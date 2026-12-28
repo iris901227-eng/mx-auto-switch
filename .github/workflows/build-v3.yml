@@ -1,4 +1,4 @@
-name: Build MX Auto Switch v3 APK
+name: Build MX Auto Switch v3 APK (fixed signature)
 
 on:
   workflow_dispatch:
@@ -13,11 +13,14 @@ permissions:
 
 jobs:
   build:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Extract v3 diagnostic source
         run: unzip -q MX-Auto-Switch-Android-Diagnostic-v3.zip -d source
       - name: Set up JDK 17
@@ -38,10 +41,33 @@ jobs:
       - name: Test and build debug APK
         working-directory: source
         run: gradle --no-daemon testDebugUnitTest assembleDebug
-      - name: Upload APK artifact
+      - name: Sign APK using permanent app key and verify certificate
+        shell: bash
+        env:
+          MX_KEYSTORE_B64: ${{ secrets.MX_SIGNING_KEYSTORE_B64 }}
+          MX_KEY_PASSWORD: ${{ secrets.MX_SIGNING_PASSWORD }}
+          EXPECTED_SHA256: b111f202442137554f991224e70f3c3d54e34105e3c9b23fa70e3319102702e1
+        run: |
+          set -euo pipefail
+          test -n "$MX_KEYSTORE_B64"
+          test -n "$MX_KEY_PASSWORD"
+          umask 077
+          ks=$(mktemp "$RUNNER_TEMP/mx-signing.XXXXXX")
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$MX_KEYSTORE_B64" | base64 --decode > "$ks"
+          unset MX_KEYSTORE_B64
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          out=MX-Auto-Switch-v3-signed.apk
+          "$signer" sign --ks "$ks" --ks-type PKCS12 --ks-key-alias mx-auto-switch --ks-pass env:MX_KEY_PASSWORD --key-pass env:MX_KEY_PASSWORD --v4-signing-enabled false --out "$out" source/app/build/outputs/apk/debug/app-debug.apk
+          unset MX_KEY_PASSWORD
+          "$signer" verify --verbose --print-certs "$out" | tee "$RUNNER_TEMP/mx-cert.txt"
+          actual=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/mx-cert.txt")
+          test "$actual" = "$EXPECTED_SHA256"
+          test "$(grep -c '^Signer #[0-9]* certificate SHA-256 digest:' "$RUNNER_TEMP/mx-cert.txt")" -eq 1
+      - name: Upload fixed-signature APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: mx-auto-switch-v3-debug-apk
-          path: source/app/build/outputs/apk/debug/app-debug.apk
+          name: mx-auto-switch-v3-signed-apk
+          path: MX-Auto-Switch-v3-signed.apk
           if-no-files-found: error
           retention-days: 30
