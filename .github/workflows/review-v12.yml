@@ -1,0 +1,67 @@
+name: V12 review - compile and unit tests
+on:
+  workflow_dispatch:
+  push:
+    branches: [v12-return-review]
+    paths:
+      - 'patches/v12.patch'
+      - '.github/workflows/review-v12.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    if: github.ref == 'refs/heads/v12-return-review'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Extract V12 diagnostic source
+        run: |
+          set -euo pipefail
+          echo 'c2db63b23eeb832820ec142dcba0a8d44acc1ee2ff140758652cc96eae22f6f9  MX-Auto-Switch-Android-Diagnostic-v9.zip' | sha256sum --check
+          unzip -q MX-Auto-Switch-Android-Diagnostic-v9.zip -d source
+          git apply --check --directory=source patches/v10.patch
+          git apply --directory=source patches/v10.patch
+          git apply --check --directory=source patches/v11.patch
+          git apply --directory=source patches/v11.patch
+          git apply --check --directory=source patches/v12.patch
+          git apply --directory=source patches/v12.patch
+          grep -F 'versionCode 12' source/app/build.gradle
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check Android SDK 35
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ] || [ ! -d "$ANDROID_HOME/build-tools/35.0.0" ]; then
+            sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+          fi
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Test and build debug APK
+        working-directory: source
+        run: gradle --no-daemon testDebugUnitTest assembleDebug
+      - name: Verify automated test results
+        working-directory: source
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, os, xml.etree.ElementTree as ET
+          paths = glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')
+          assert paths, 'JUnit reports missing'
+          suites = [ET.parse(p).getroot() for p in paths]
+          tests = sum(int(s.get('tests', 0)) for s in suites)
+          failures = sum(int(s.get('failures', 0)) + int(s.get('errors', 0)) + int(s.get('skipped', 0)) for s in suites)
+          assert tests >= 46 and failures == 0, (tests, failures)
+          print(f'PASS: {tests} tests; {failures} failed or skipped')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write(f'## Unit tests: {tests} passed; {failures} failed/skipped\n')
+          PY
