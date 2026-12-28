@@ -1,0 +1,61 @@
+name: Test signed V8 upgrade (existing APK)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/test-v8-install.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: actions/download-artifact@v4
+        with:
+          name: mx-auto-switch-v7-signed-apk
+          run-id: '52238842906'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: mx-auto-switch-v8-signed-apk
+          run-id: '52243381440'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: v8
+      - name: Verify exact V8 APK
+        run: echo '5f99de6d35dcbe3bfd421ec4000a79fe6dd43c97804746bab10ebee16d28f5fe  v8/MX-Auto-Switch-v8-signed.apk' | sha256sum --check
+      - name: Prepare runner emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -e /dev/kvm
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          manager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$manager"
+          export PATH="$sdk/cmdline-tools/latest/bin:$sdk/platform-tools:$sdk/emulator:$PATH"
+          "$manager" --install "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+          echo no | avdmanager create avd --force -n mx-v8 -k "system-images;android-35;google_apis;x86_64"
+          nohup "$sdk/emulator/emulator" -avd mx-v8 -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -wipe-data > "$RUNNER_TEMP/emulator.log" 2>&1 &
+          printf '%s\n' "$sdk/platform-tools" >> "$GITHUB_PATH"
+      - name: Upgrade and launch exact delivered APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          unzip -q MX-Auto-Switch-Android-Diagnostic-v8.zip -d source
+          timeout 480 bash source/scripts/emulator-smoke.sh v7/MX-Auto-Switch-v7-signed.apk v8/MX-Auto-Switch-v8-signed.apk | tee "$RUNNER_TEMP/mx-smoke.log"
+          cat "$RUNNER_TEMP/mx-smoke.log" >> "$GITHUB_STEP_SUMMARY"
+      - name: Print emulator diagnostics on failure
+        if: failure()
+        run: |
+          if [ -f "$RUNNER_TEMP/emulator.log" ]; then tail -80 "$RUNNER_TEMP/emulator.log"; fi
