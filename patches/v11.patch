@@ -1,0 +1,923 @@
+diff --git a/README.md b/README.md
+index 76eb716..853f4e3 100644
+--- a/README.md
++++ b/README.md
+@@ -123,3 +123,10 @@
+ - V9 observed UID 2000 with app package attribution. V10 checks the actual shell UID, PackageManager package ownership and both Bluetooth permissions, then creates a fresh Bluetooth Adapter from the matching AttributionSource. Device attribution is checked before any GATT call. Non-SDK API failure stops the diagnostic; no global hidden API exemption, root, or permission grant.
+ - Existing CCCD is read and only an already-enabled matching subscription is used. No descriptor writes, arbitrary vendor writes, or actual host-switch command. Only previously validated HID++ read-only queries can be sent after report route proof.
+ - The diagnostic remains hardware-dependent. An emulator smoke test verifies installation and data preservation, not actual Logitech communication.
++
++## V11: process-local Bluetooth bootstrap and adapter-path evidence
++- V10 confirmed shell UID/package/permissions but the adapter factory was unavailable and the manager fallback returned no usable adapter. V11 distinguishes identity, adapter initialization and device attribution failures.
++- AOSP's normal ActivityThread initializes the BluetoothServiceManager; a Shizuku app_process UserService can omit that step. Initialize only the Bluetooth manager if its getter positively reports absence, then re-check. No global module initialization, field mutation, permission grant, root or hidden-API exemptions.
++- Preserve checked shell attribution through the Android 14+ device context transformation. Try bounded adapter routes and inspect the actual device's source before permissioned adapter/device calls and again before GATT. A null or unverified route is never accepted.
++- Existing verified read-only HID++ Ping/GetFeature/GetHostInfo allowlist is unchanged. No remote CCCD write, report-data capture or channel-switch command. Physical Samsung Android 17 validation remains necessary.
++- VersionCode 11, existing package, signing cert, settings and CSV retention. CI checks V10→V11 install and launch on an isolated API35 emulator; this does not prove hardware GATT/HID++ transport.
+diff --git a/app/build.gradle b/app/build.gradle
+index 7d5dd42..a47e11c 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -21,8 +21,8 @@ android {
+         applicationId 'com.example.mxautoswitch'
+         minSdk 26
+         targetSdk 35
+-        versionCode 10
+-        versionName '10.0.0'
++        versionCode 11
++        versionName '11.0.0'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/example/mxautoswitch/MainActivity.kt b/app/src/main/java/com/example/mxautoswitch/MainActivity.kt
+index 753eee8..48f3661 100644
+--- a/app/src/main/java/com/example/mxautoswitch/MainActivity.kt
++++ b/app/src/main/java/com/example/mxautoswitch/MainActivity.kt
+@@ -87,7 +87,7 @@ class MainActivity : Activity() {
+             setBackgroundColor(0xFFF7F8FA.toInt())
+         }
+         val title = TextView(this).apply {
+-            text = "MX Auto Switch v10\nBluetooth Diagnostic"
++            text = "MX Auto Switch v11\nBluetooth Diagnostic"
+             textSize = 25f
+             setTextColor(0xFF111827.toInt())
+             setPadding(0, 0, 0, 16)
+@@ -103,9 +103,9 @@ class MainActivity : Activity() {
+         root.addView(makeButton("감지 시작") { startMonitoring() })
+         root.addView(makeButton("감지 중지") { BluetoothMonitorService.stop(this); status.text = "감지 서비스 중지 요청됨" })
+         root.addView(makeButton("마우스 GATT 권한 진단 (v2)") { selectMouseForProbe(false) })
+-        root.addView(makeButton("V10 Shizuku HID 진단") { selectShellMouse() })
+-        root.addView(makeButton("V10 진단 시작 (원시 HEX 포함)") { selectMouseForProbe(true, true) })
+-        root.addView(makeButton("V10 진단 시작 (원시 HEX 제외)") { selectMouseForProbe(true, false) })
++        root.addView(makeButton("V11 Shizuku HID 진단") { selectShellMouse() })
++        root.addView(makeButton("V11 진단 시작 (원시 HEX 포함)") { selectMouseForProbe(true, true) })
++        root.addView(makeButton("V11 진단 시작 (원시 HEX 제외)") { selectMouseForProbe(true, false) })
+         root.addView(makeButton("진단 중지") {
+             probe.cancel()
+             vendorProbe.cancel()
+@@ -208,7 +208,7 @@ class MainActivity : Activity() {
+                             else "원시 HEX OFF: 데이터 길이와 변화만 저장합니다."
+                     } else "서비스 목록과 HID 정보 접근 가능 여부만 기록합니다."
+                     AlertDialog.Builder(this)
+-                        .setTitle(if (advanced && capture) "V10 · 원시 HEX 포함" else "읽기 전용 진단")
++                        .setTitle(if (advanced && capture) "V11 · 원시 HEX 포함" else "읽기 전용 진단")
+                         .setMessage(explanation + "\n실제 채널 전환이나 페어링 변경은 하지 않습니다.")
+                         .setNegativeButton("취소", null)
+                         .setPositiveButton(if (capture) "동의 후 시작" else "시작") { _, _ ->
+@@ -235,7 +235,7 @@ class MainActivity : Activity() {
+         if (!permission.contains("service=ADB_SHELL") ||
+             !permission.contains("shellConnect=true") || !permission.contains("shellPrivileged=true")) {
+             status.text = "Shizuku 실행/권한 확인 필요"
+-            LogStore.append(this, "Shizuku", "V10_SHELL_PREREQUISITE | $permission", "")
++            LogStore.append(this, "Shizuku", "V11_SHELL_PREREQUISITE | $permission", "")
+             refreshLog()
+             return
+         }
+@@ -252,7 +252,7 @@ class MainActivity : Activity() {
+                 return
+             }
+             fun confirm(address: String) {
+-                AlertDialog.Builder(this).setTitle("V10 Shizuku HID 진단")
++                AlertDialog.Builder(this).setTitle("V11 Shizuku HID 진단")
+                     .setMessage("휴대폰에서 마우스가 작동하는 상태로 진행하세요. Shell 권한으로 표준 HID 보고서 맵 및 참조를 읽고, 검증된 경로에서만 HID++ Root 조회를 합니다. 최대 3분. 이미 활성화된 알림만 로컬에서 구독하며 CCCD는 변경하지 않습니다. 실제 호스트 변경, 페어링 및 기타 설정 변경은 하지 않습니다. 원격 프로세스는 진단 후 종료합니다.")
+                     .setNegativeButton("취소", null)
+                     .setPositiveButton("진단 시작") { _, _ ->
+@@ -275,7 +275,7 @@ class MainActivity : Activity() {
+ 
+     private fun advancedTools() {
+         AlertDialog.Builder(this).setTitle("추가 진단 도구")
+-            .setItems(arrayOf("HCI 로그 파일 분석 (btsnoop / ZIP)", "HCI 로그 수집 안내", "Shizuku 권한 검사 (읽기 전용)", "V10 Shizuku HID 진단")) { _, index ->
++            .setItems(arrayOf("HCI 로그 파일 분석 (btsnoop / ZIP)", "HCI 로그 수집 안내", "Shizuku 권한 검사 (읽기 전용)", "V11 Shizuku HID 진단")) { _, index ->
+                 when (index) {
+                     0 -> {
+                         hciTargets = try {
+@@ -290,7 +290,7 @@ class MainActivity : Activity() {
+                         startActivityForResult(i, 61)
+                     }
+                     1 -> AlertDialog.Builder(this).setTitle("HCI 수집 안내")
+-                        .setMessage("설정 → 개발자 옵션 → Bluetooth HCI 스누프 로그 활성화. 블루투스를 껐다 켜고 마우스를 휴대폰에 재연결한 뒤 V10 진단을 실행하고 개발자 옵션의 버그 신고(버그 리포트) ZIP 또는 btsnoop_hci.log를 저장하세요. 수집 후 스누프 로그를 끄세요. 기종별 메뉴와 파일 제공 여부는 다릅니다. HCI 로그에는 타 기기의 통신과 개인정보도 포함될 수 있으니 원본을 공개 공유하지 마세요. V10은 가져온 파일에서 마우스 연결 및 전용 UUID의 ATT 핸들을 찾아 읽기·쓰기·알림과 HID++ 조회 응답을 대조합니다. 캐시 때문에 UUID 탐색이 생략되면 미확인으로 남습니다. 원본은 저장하지 않고 요약만 CSV에 기록합니다.")
++                        .setMessage("설정 → 개발자 옵션 → Bluetooth HCI 스누프 로그 활성화. 블루투스를 껐다 켜고 마우스를 휴대폰에 재연결한 뒤 V11 진단을 실행하고 개발자 옵션의 버그 신고(버그 리포트) ZIP 또는 btsnoop_hci.log를 저장하세요. 수집 후 스누프 로그를 끄세요. 기종별 메뉴와 파일 제공 여부는 다릅니다. HCI 로그에는 타 기기의 통신과 개인정보도 포함될 수 있으니 원본을 공개 공유하지 마세요. V11은 가져온 파일에서 마우스 연결 및 전용 UUID의 ATT 핸들을 찾아 읽기·쓰기·알림과 HID++ 조회 응답을 대조합니다. 캐시 때문에 UUID 탐색이 생략되면 미확인으로 남습니다. 원본은 저장하지 않고 요약만 CSV에 기록합니다.")
+                         .setPositiveButton("확인", null).show()
+                     2 -> checkShizuku()
+                     3 -> selectShellMouse()
+@@ -300,7 +300,7 @@ class MainActivity : Activity() {
+ 
+     private fun showShizukuResult() {
+         val result = ShizukuProbe.inspect(this)
+-        LogStore.append(this, "Shizuku", "V10_SHIZUKU_RESULT | $result", "")
++        LogStore.append(this, "Shizuku", "V11_SHIZUKU_RESULT | $result", "")
+         status.text = result
+         refreshLog()
+         AlertDialog.Builder(this).setTitle("Shizuku 권한 검사 결과")
+@@ -335,7 +335,7 @@ class MainActivity : Activity() {
+             val result = try {
+                 contentResolver.openInputStream(uri)?.use { HciSnoop.analyze(it, hciTargets) } ?: "파일 열기 실패"
+             } catch (e: Exception) { "분석 실패: ${e.javaClass.simpleName} · ${e.message ?: ""}" }
+-            LogStore.append(this, "HCI import", "V10_HCI_SUMMARY | $result", "")
++            LogStore.append(this, "HCI import", "V11_HCI_SUMMARY | $result", "")
+             runOnUiThread {
+                 if (!isDestroyed) {
+                     status.text = result
+diff --git a/app/src/main/java/com/example/mxautoswitch/ShellAdapterGate.kt b/app/src/main/java/com/example/mxautoswitch/ShellAdapterGate.kt
+new file mode 100644
+index 0000000..2d05222
+--- /dev/null
++++ b/app/src/main/java/com/example/mxautoswitch/ShellAdapterGate.kt
+@@ -0,0 +1,63 @@
++package com.example.mxautoswitch
++
++/** Pure fail-closed orchestration. Platform calls are injected so their nulls,
++ * failures and provenance checks can be tested without Bluetooth hardware. */
++internal object ShellAdapterGate {
++    enum class Bootstrap { ALREADY_PRESENT, INITIALIZED, STILL_ABSENT, UNAVAILABLE }
++    enum class Failure { ADAPTER_UNAVAILABLE, DEVICE_ATTRIBUTION_UNVERIFIED }
++    data class Candidate<T>(val name: String, val create: () -> T?)
++    data class Selection<T>(val value: T?, val failure: Failure?)
++
++    fun bootstrap(read: () -> Any?, initialize: () -> Unit, event: (String) -> Unit): Bootstrap {
++        val initial = try { read() } catch (e: Exception) {
++            event("read_error=${error(e)}"); return Bootstrap.UNAVAILABLE
++        } catch (e: LinkageError) {
++            event("read_error=${error(e)}"); return Bootstrap.UNAVAILABLE
++        }
++        if (initial != null) return Bootstrap.ALREADY_PRESENT
++        event("manager_absent=true")
++        // Only a positively confirmed absent manager can trigger initialization.
++        try { initialize() } catch (e: Exception) {
++            event("init_error=${error(e)}")
++        } catch (e: LinkageError) {
++            event("init_error=${error(e)}")
++        }
++        return try {
++            if (read() != null) Bootstrap.INITIALIZED else Bootstrap.STILL_ABSENT
++        } catch (e: Exception) {
++            event("recheck_error=${error(e)}"); Bootstrap.UNAVAILABLE
++        } catch (e: LinkageError) {
++            event("recheck_error=${error(e)}"); Bootstrap.UNAVAILABLE
++        }
++    }
++
++    fun <T : Any> choose(candidates: List<Candidate<T>>, verify: (T) -> Boolean,
++                         event: (String) -> Unit): Selection<T> {
++        var rejected = false
++        for (route in candidates) {
++            val value = try { route.create() } catch (e: Exception) {
++                event("route=${route.name} result=exception error=${error(e)}"); continue
++            } catch (e: LinkageError) {
++                event("route=${route.name} result=exception error=${error(e)}"); continue
++            }
++            if (value == null) {
++                event("route=${route.name} result=null"); continue
++            }
++            val verified = try { verify(value) } catch (e: Exception) {
++                event("route=${route.name} verify_error=${error(e)}"); false
++            } catch (e: LinkageError) {
++                event("route=${route.name} verify_error=${error(e)}"); false
++            }
++            if (verified) {
++                event("route=${route.name} result=verified")
++                return Selection(value, null)
++            }
++            rejected = true
++            event("route=${route.name} result=attribution_unverified")
++        }
++        return Selection(null, if (rejected) Failure.DEVICE_ATTRIBUTION_UNVERIFIED else Failure.ADAPTER_UNAVAILABLE)
++    }
++
++    fun error(t: Throwable): String =
++        t.javaClass.simpleName + (t.cause?.let { " cause=${it.javaClass.simpleName}" } ?: "")
++}
+diff --git a/app/src/main/java/com/example/mxautoswitch/ShellAttribution.kt b/app/src/main/java/com/example/mxautoswitch/ShellAttribution.kt
+index 0260200..1789133 100644
+--- a/app/src/main/java/com/example/mxautoswitch/ShellAttribution.kt
++++ b/app/src/main/java/com/example/mxautoswitch/ShellAttribution.kt
+@@ -23,16 +23,50 @@ internal object ShellIdentityGate {
+     fun matches(uid: Int, packageName: String?): Boolean = uid == UID && packageName == PACKAGE
+ }
+ 
+-/** The Shizuku context can retain the application's package even with UID 2000.
+- * Build a fresh source for the actual process identity only after PM and permission checks.
+- * The framework BluetoothManager constructor is non-SDK; if unavailable, stop without I/O.
++/**
++ * Shizuku UserService is started by app_process, not a normal application
++ * ActivityThread.main. AOSP's process-local BluetoothServiceManager can be absent.
++ * Probe the exact framework initializer, initialize only a confirmed missing
++ * Bluetooth manager, then verify each adapter's actual device attribution.
++ * No framework field is mutated, no global hidden-API exemptions, no grants.
+  */
+ @SuppressLint("NewApi", "MissingPermission")
++@Suppress("DEPRECATION")
+ internal object ShellAttribution {
+     data class Resolved(val context: Context, val adapter: BluetoothAdapter)
++    data class Result(val resolved: Resolved?, val reason: String)
+ 
+-    fun resolve(owner: Context, event: (String) -> Unit): Resolved? {
+-        if (Build.VERSION.SDK_INT < 31 || Process.myUid() != ShellIdentityGate.UID) return null
++    // Android 14+ BluetoothManager pins the device context. Preserve the true
++    // shell source across that wrapper transformation as well.
++    private class SourceContext(base: Context, private val source: AttributionSource) : ContextWrapper(base) {
++        override fun getAttributionSource(): AttributionSource = source
++        override fun createDeviceContext(deviceId: Int): Context {
++            require(deviceId == Context.DEVICE_ID_DEFAULT) { "Only the default physical device is supported" }
++            return SourceContext(super.createDeviceContext(deviceId), source)
++        }
++    }
++
++    @Synchronized
++    private fun bootstrapBluetooth(event: (String) -> Unit): ShellAdapterGate.Bootstrap {
++        return ShellAdapterGate.bootstrap(
++            read = {
++                Class.forName("android.bluetooth.BluetoothFrameworkInitializer")
++                    .getDeclaredMethod("getBluetoothServiceManager").invoke(null)
++            },
++            initialize = {
++                val clazz = Class.forName("android.os.BluetoothServiceManager")
++                val manager = clazz.getDeclaredConstructor().newInstance()
++                Class.forName("android.bluetooth.BluetoothFrameworkInitializer")
++                    .getDeclaredMethod("setBluetoothServiceManager", clazz).invoke(null, manager)
++            },
++            event = { event("V11_SHELL_BOOTSTRAP_STEP | $it") }
++        )
++    }
++
++    fun resolve(owner: Context, target: String, event: (String) -> Unit): Result {
++        if (Build.VERSION.SDK_INT < 31 || Process.myUid() != ShellIdentityGate.UID)
++            return Result(null, "IDENTITY_UNVERIFIED")
++        var identityVerified = false
+         return try {
+             val base = owner.createPackageContext(ShellIdentityGate.PACKAGE, 0)
+             val pm = base.packageManager
+@@ -42,48 +76,82 @@ internal object ShellAttribution {
+             val privileged = base.checkPermission("android.permission.BLUETOOTH_PRIVILEGED", Process.myPid(), Process.myUid()) == PackageManager.PERMISSION_GRANTED
+             val original = base.attributionSource
+             val verified = ShellIdentityGate.authorized(Process.myUid(), packageUid, packages, connect, privileged)
+-            event("V10_SHELL_IDENTITY | uid=${Process.myUid()} packageUid=$packageUid owned=${ShellIdentityGate.PACKAGE in packages} connect=$connect privileged=$privileged verified=$verified originalUid=${original.uid} originalPackage=${original.packageName}")
+-            if (!verified) return null
++            event("V11_SHELL_IDENTITY | uid=${Process.myUid()} packageUid=$packageUid owned=${ShellIdentityGate.PACKAGE in packages} connect=$connect privileged=$privileged verified=$verified originalUid=${original.uid} originalPackage=${original.packageName}")
++            if (!verified) return Result(null, "IDENTITY_UNVERIFIED")
++            identityVerified = true
+             val source = AttributionSource.Builder(Process.myUid()).setPackageName(ShellIdentityGate.PACKAGE)
+                 .apply { if (Build.VERSION.SDK_INT >= 34) setPid(Process.myPid()) }.build()
+-            val ctx = object : ContextWrapper(base) {
+-                override fun getAttributionSource(): AttributionSource = source
+-            }
+-            if (!ShellIdentityGate.matches(ctx.attributionSource.uid, ctx.attributionSource.packageName)) return null
+-            // Construct a new manager, because the existing context's cached service can
+-            // retain the original app attribution. Do not mutate framework singleton state.
+-            val adapter = try {
+-                BluetoothAdapter::class.java.getDeclaredMethod("createAdapter", AttributionSource::class.java)
+-                    .invoke(null, source) as BluetoothAdapter
++            val ctx = SourceContext(base, source)
++            if (!ShellIdentityGate.matches(ctx.attributionSource.uid, ctx.attributionSource.packageName))
++                return Result(null, "CONTEXT_ATTRIBUTION_UNVERIFIED")
++            val bootstrap = bootstrapBluetooth(event)
++            event("V11_SHELL_BOOTSTRAP | state=$bootstrap; process_local=true")
++            val paths = listOf(
++                ShellAdapterGate.Candidate("fresh_manager") {
++                    BluetoothManager::class.java.getDeclaredConstructor(Context::class.java).newInstance(ctx).adapter
++                },
++                ShellAdapterGate.Candidate("source_factory") {
++                    BluetoothAdapter::class.java.getDeclaredMethod("createAdapter", AttributionSource::class.java)
++                        .invoke(null, source) as? BluetoothAdapter
++                },
++                // A cached service/default adapter can carry the app attribution.
++                // It is accepted only after inspecting a local BluetoothDevice object.
++                ShellAdapterGate.Candidate("context_manager") {
++                    ctx.getSystemService(BluetoothManager::class.java)?.adapter
++                },
++                ShellAdapterGate.Candidate("default_adapter") { BluetoothAdapter.getDefaultAdapter() }
++            )
++            val selected = ShellAdapterGate.choose(paths,
++                verify = { candidate ->
++                    // This creates only a local BluetoothDevice object, not a
++                    // connection or bond; check it before any permissioned calls.
++                    verifyDevice(candidate.getRemoteDevice(target), event, "adapter_candidate")
++                },
++                event = { event("V11_SHELL_ADAPTER_ROUTE | $it") })
++            val adapter = selected.value ?: return Result(null, selected.failure?.name ?: "ADAPTER_UNAVAILABLE")
++            // Some BluetoothDevice implementations use the process default
++            // adapter internally to reach the service. Observe availability only;
++            // never perform permissioned calls with its unverified attribution.
++            try {
++                event("V11_SHELL_DEFAULT_ADAPTER | available=${BluetoothAdapter.getDefaultAdapter() != null}")
+             } catch (e: Exception) {
+-                event("V10_SHELL_ADAPTER_FALLBACK | ${e.javaClass.simpleName}")
+-                BluetoothManager::class.java.getDeclaredConstructor(Context::class.java).newInstance(ctx).adapter
+-                    ?: return null
++                event("V11_SHELL_DEFAULT_ADAPTER | unavailable=${ShellAdapterGate.error(e)}")
++            } catch (e: LinkageError) {
++                event("V11_SHELL_DEFAULT_ADAPTER | unavailable=${ShellAdapterGate.error(e)}")
+             }
+-            event("V10_SHELL_ATTRIBUTION | uid=${source.uid} package=${source.packageName} verified=true adapter=fresh; transport=UNVERIFIED")
+-            Resolved(ctx, adapter)
++            event("V11_SHELL_ATTRIBUTION | uid=${source.uid} package=${source.packageName} verified=true adapter=verified; transport=UNVERIFIED")
++            Result(Resolved(ctx, adapter), "ADAPTER_READY")
+         } catch (e: Exception) {
+-            event("V10_SHELL_ATTRIBUTION_FAILED | ${e.javaClass.simpleName} cause=${e.cause?.javaClass?.simpleName ?: "none"}")
+-            null
++            event("V11_SHELL_RESOLVE_ERROR | ${ShellAdapterGate.error(e)} identityVerified=$identityVerified")
++            Result(null, if (identityVerified) "ADAPTER_UNAVAILABLE" else "IDENTITY_UNVERIFIED")
+         } catch (e: LinkageError) {
+-            event("V10_SHELL_ATTRIBUTION_FAILED | ${e.javaClass.simpleName}")
+-            null
++            event("V11_SHELL_RESOLVE_ERROR | ${ShellAdapterGate.error(e)} identityVerified=$identityVerified")
++            Result(null, if (identityVerified) "ADAPTER_UNAVAILABLE" else "IDENTITY_UNVERIFIED")
+         }
+     }
+ 
+-    /** connectGatt uses the BluetoothDevice's attribution, not just the supplied Context.
+-     * Read it from the instance returned by the fresh adapter; never overwrite it.
+-     */
+-    fun verifyDevice(device: BluetoothDevice, event: (String) -> Unit): Boolean {
++    /** BluetoothDevice.connectGatt uses its own attribution. Never overwrite it. */
++    fun verifyDevice(device: BluetoothDevice, event: (String) -> Unit, stage: String = "bonded_device"): Boolean {
+         return try {
+-            val field = BluetoothDevice::class.java.getDeclaredField("mAttributionSource")
+-            field.isAccessible = true
+-            val src = field.get(device) as? AttributionSource ?: return false
+-            val verified = ShellIdentityGate.matches(src.uid, src.packageName)
+-            event("V10_DEVICE_ATTRIBUTION | uid=${src.uid} package=${src.packageName} verified=$verified")
++            val source = try {
++                BluetoothDevice::class.java.getDeclaredMethod("getAttributionSource")
++                    .invoke(device) as? AttributionSource
++            } catch (e: Exception) {
++                event("V11_DEVICE_ATTRIBUTION_GETTER | stage=$stage ${ShellAdapterGate.error(e)}")
++                null
++            } ?: run {
++                val field = BluetoothDevice::class.java.getDeclaredField("mAttributionSource")
++                field.isAccessible = true
++                field.get(device) as? AttributionSource
++            }
++            val verified = source != null && ShellIdentityGate.matches(source.uid, source.packageName)
++            event("V11_DEVICE_ATTRIBUTION | stage=$stage uid=${source?.uid} package=${source?.packageName} verified=$verified")
+             verified
+         } catch (e: Exception) {
+-            event("V10_DEVICE_ATTRIBUTION_FAILED | ${e.javaClass.simpleName}")
++            event("V11_DEVICE_ATTRIBUTION_FAILED | stage=$stage ${ShellAdapterGate.error(e)}")
++            false
++        } catch (e: LinkageError) {
++            event("V11_DEVICE_ATTRIBUTION_FAILED | stage=$stage ${ShellAdapterGate.error(e)}")
+             false
+         }
+     }
+diff --git a/app/src/main/java/com/example/mxautoswitch/ShellHidClient.kt b/app/src/main/java/com/example/mxautoswitch/ShellHidClient.kt
+index ad060f2..def0735 100644
+--- a/app/src/main/java/com/example/mxautoswitch/ShellHidClient.kt
++++ b/app/src/main/java/com/example/mxautoswitch/ShellHidClient.kt
+@@ -16,7 +16,7 @@ internal class ShellHidClient(
+ ) {
+     private val handler = Handler(Looper.getMainLooper())
+     private val args = Shizuku.UserServiceArgs(ComponentName(context, ShellHidService::class.java))
+-        .processNameSuffix("mx_hid_v10").version(10).daemon(false).debuggable(false)
++        .processNameSuffix("mx_hid_v11").version(11).daemon(false).debuggable(false)
+     private var connection: ServiceConnection? = null
+     private var remote: IShellHidService? = null
+     private var activeAddress = ""
+@@ -24,13 +24,13 @@ internal class ShellHidClient(
+     private var started = false
+     val isActive: Boolean get() = connection != null
+     private val bindTimeout = Runnable {
+-        if (isActive && !started) complete("V10_SHELL_CLIENT_COMPLETE | UNKNOWN | 서비스 연결 시간 초과")
++        if (isActive && !started) complete("V11_SHELL_CLIENT_COMPLETE | UNKNOWN | 서비스 연결 시간 초과")
+     }
+     private val fullTimeout = Runnable {
+         if (isActive) {
+             val service = remote
+             if (service != null) Thread { try { service.cancelProbe() } catch (_: Exception) {} }.start()
+-            complete("V10_SHELL_CLIENT_COMPLETE | UNKNOWN | 전체 진단 시간 초과")
++            complete("V11_SHELL_CLIENT_COMPLETE | UNKNOWN | 전체 진단 시간 초과")
+         }
+     }
+ 
+@@ -39,7 +39,7 @@ internal class ShellHidClient(
+         activeAddress = address
+         val serial = ++generation
+         started = false
+-        onEvent(address, "V10_SHELL_CLIENT_START | 원격 GATT 진단 · 실제 전환 없음")
++        onEvent(address, "V11_SHELL_CLIENT_START | 원격 GATT 진단 · 실제 전환 없음")
+         onStatus("Shizuku Shell HID 연결 중…")
+         val conn = object : ServiceConnection {
+             override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+@@ -48,7 +48,7 @@ internal class ShellHidClient(
+                     if (serial != generation || connection !== source || started) return@post
+                     val service = IShellHidService.Stub.asInterface(binder)
+                     if (service == null) {
+-                        complete("V10_SHELL_CLIENT_COMPLETE | UNKNOWN | null binder")
++                        complete("V11_SHELL_CLIENT_COMPLETE | UNKNOWN | null binder")
+                         return@post
+                     }
+                     handler.removeCallbacks(bindTimeout)
+@@ -58,22 +58,22 @@ internal class ShellHidClient(
+                     onStatus("Shizuku HID 진단 중 · 최대 3분 · 채널 변경 금지")
+                     Thread {
+                         val result = try { service.runProbe(address) }
+-                        catch (e: Exception) { "V10_SHELL_REMOTE_COMPLETE | UNKNOWN | ${e.javaClass.simpleName}" }
++                        catch (e: Exception) { "V11_SHELL_REMOTE_COMPLETE | UNKNOWN | ${e.javaClass.simpleName}" }
+                         handler.post {
+                             if (serial != generation || connection !== source) return@post
+                             result.lineSequence().filter { it.isNotBlank() }.take(250).forEach {
+                                 onEvent(address, it.take(1800))
+                             }
+-                            val summary = result.lineSequence().lastOrNull { it.startsWith("V10_SHELL_REMOTE_COMPLETE") }
+-                                ?: "V10_SHELL_REMOTE_COMPLETE | UNKNOWN | 원격 완료 응답 미확인"
+-                            complete("V10_SHELL_CLIENT_COMPLETE | $summary")
++                            val summary = result.lineSequence().lastOrNull { it.startsWith("V11_SHELL_REMOTE_COMPLETE") }
++                                ?: "V11_SHELL_REMOTE_COMPLETE | UNKNOWN | 원격 완료 응답 미확인"
++                            complete("V11_SHELL_CLIENT_COMPLETE | $summary")
+                         }
+                     }.start()
+                 }
+             }
+             override fun onServiceDisconnected(name: ComponentName?) {
+                 handler.post {
+-                    if (serial == generation && connection === this) complete("V10_SHELL_CLIENT_COMPLETE | UNKNOWN | 원격 서비스 연결 종료")
++                    if (serial == generation && connection === this) complete("V11_SHELL_CLIENT_COMPLETE | UNKNOWN | 원격 서비스 연결 종료")
+                 }
+             }
+         }
+@@ -82,7 +82,7 @@ internal class ShellHidClient(
+             Shizuku.bindUserService(args, conn)
+             handler.postDelayed(bindTimeout, 18000)
+         } catch (e: Exception) {
+-            complete("V10_SHELL_CLIENT_COMPLETE | UNKNOWN | bind ${e.javaClass.simpleName}")
++            complete("V11_SHELL_CLIENT_COMPLETE | UNKNOWN | bind ${e.javaClass.simpleName}")
+         }
+     }
+ 
+@@ -97,7 +97,7 @@ internal class ShellHidClient(
+         if (!isActive) return
+         val service = remote
+         if (service == null) {
+-            complete("V10_SHELL_CLIENT_COMPLETE | CANCELLED | 원격 연결 중지")
++            complete("V11_SHELL_CLIENT_COMPLETE | CANCELLED | 원격 연결 중지")
+             return
+         }
+         onStatus("Shizuku 진단 중지 요청됨")
+diff --git a/app/src/main/java/com/example/mxautoswitch/ShellHidService.kt b/app/src/main/java/com/example/mxautoswitch/ShellHidService.kt
+index 39f8559..3c75a71 100644
+--- a/app/src/main/java/com/example/mxautoswitch/ShellHidService.kt
++++ b/app/src/main/java/com/example/mxautoswitch/ShellHidService.kt
+@@ -2,9 +2,7 @@ package com.example.mxautoswitch
+ 
+ import android.annotation.SuppressLint
+ import android.bluetooth.BluetoothAdapter
+-import android.bluetooth.BluetoothManager
+ import android.content.Context
+-import android.content.pm.PackageManager
+ import android.os.Binder
+ import android.os.Build
+ import android.os.Handler
+@@ -34,47 +32,59 @@ class ShellHidService @JvmOverloads constructor(private val userContext: Context
+         userContext?.applicationInfo?.uid == Binder.getCallingUid()
+ 
+     override fun runProbe(address: String?): String {
+-        if (!fromOwner()) return "V10_SHELL_REJECTED | caller UID mismatch"
+-        if (!busy.compareAndSet(false, true)) return "V10_SHELL_BUSY | 진단 실행 중"
++        if (!fromOwner()) return "V11_SHELL_REJECTED | caller UID mismatch"
++        if (!busy.compareAndSet(false, true)) return "V11_SHELL_BUSY | 진단 실행 중"
+         val identity = Binder.clearCallingIdentity()
+         val events = mutableListOf<String>()
+         fun event(value: String) { synchronized(events) { if (events.size < 250) events.add(value.replace('\n',' ').replace('\r',' ')) } }
+         fun result() = synchronized(events) { events.joinToString("\n") }
+         try {
+-            event("V10_SHELL_REMOTE_START | uid=${Process.myUid()}")
++            event("V11_SHELL_REMOTE_START | uid=${Process.myUid()}")
+             if (cancelled.get()) {
+-                event("V10_SHELL_REMOTE_COMPLETE | CANCELLED | 시작 전 중지")
++                event("V11_SHELL_REMOTE_COMPLETE | CANCELLED | 시작 전 중지")
+                 return result()
+             }
+             if (Build.VERSION.SDK_INT < 31 || Process.myUid() != 2000) {
+-                event("V10_SHELL_REMOTE_COMPLETE | UNKNOWN | ADB shell/Android 12+만 지원")
++                event("V11_SHELL_REMOTE_COMPLETE | UNKNOWN | ADB shell/Android 12+만 지원")
+                 return result()
+             }
+             val target = address?.uppercase()
+             if (target == null || !BluetoothAdapter.checkBluetoothAddress(target)) {
+-                event("V10_SHELL_REMOTE_COMPLETE | UNKNOWN | 잘못된 장치 주소")
++                event("V11_SHELL_REMOTE_COMPLETE | UNKNOWN | 잘못된 장치 주소")
+                 return result()
+             }
+             val ownerContext = userContext ?: throw IllegalStateException("no context")
+-            val shell = ShellAttribution.resolve(ownerContext, ::event)
++            val resolution = ShellAttribution.resolve(ownerContext, target, ::event)
++            val shell = resolution.resolved
+             if (shell == null) {
+-                event("V10_SHELL_REMOTE_COMPLETE | UNKNOWN | Shell 호출 주체 또는 권한 검증 실패")
++                event("V11_SHELL_REMOTE_COMPLETE | UNKNOWN | ${resolution.reason}; 실제 채널 전환 미실행")
+                 return result()
+             }
+             val ctx = shell.context
+             val adapter = shell.adapter
+-            val selected = adapter?.bondedDevices?.singleOrNull {
+-                it.address.equals(target, ignoreCase = true) &&
+-                    it.name?.lowercase()?.replace(" ", "")?.contains("mxmaster3s") == true
++            if (!adapter.isEnabled) {
++                event("V11_SHELL_REMOTE_COMPLETE | UNKNOWN | BLUETOOTH_DISABLED; 실제 채널 전환 미실행")
++                return result()
++            }
++            // Only the selected address may be inspected. Never query a device's
++            // name or bond state before checking the actual object's attribution.
++            val selected = adapter.bondedDevices?.singleOrNull {
++                it.address.equals(target, ignoreCase = true)
++            }
++            if (selected == null) {
++                event("V11_SHELL_REMOTE_COMPLETE | UNKNOWN | BONDED_DEVICE_NOT_FOUND; 실제 채널 전환 미실행")
++                return result()
+             }
+-            if (selected != null && !ShellAttribution.verifyDevice(selected, ::event)) {
+-                event("V10_SHELL_REMOTE_COMPLETE | UNKNOWN | 실제 BluetoothDevice attribution 미검증")
++            if (!ShellAttribution.verifyDevice(selected, ::event)) {
++                event("V11_SHELL_REMOTE_COMPLETE | UNKNOWN | DEVICE_ATTRIBUTION_UNVERIFIED; 실제 채널 전환 미실행")
+                 return result()
+             }
+-            if (selected == null || adapter?.isEnabled != true) {
+-                event("V10_SHELL_REMOTE_COMPLETE | UNKNOWN | 해당 페어링 MX Master 3S 또는 Bluetooth 미확인")
++            if (selected.name?.lowercase()?.replace(" ", "")?.contains("mxmaster3s") != true ||
++                selected.bondState != android.bluetooth.BluetoothDevice.BOND_BONDED) {
++                event("V11_SHELL_REMOTE_COMPLETE | UNKNOWN | TARGET_NOT_CONFIRMED; 실제 채널 전환 미실행")
+                 return result()
+             }
++            event("V11_SHELL_TARGET | bonded=true nameVerified=true; GATT transport not yet verified")
+             val done = CountDownLatch(1)
+             completion = done
+             if (!handler.post {
+@@ -83,17 +93,20 @@ class ShellHidService @JvmOverloads constructor(private val userContext: Context
+                     val p = VendorGattProbe(ctx, onUpdate = {}, useProvidedContext = true,
+                         verifiedShell = true,
+                         eventSink = { _, type, detail, _ ->
+-                            event("V10_SHELL_EVENT | $type | $detail")
+-                            if (type == "V10_COMPLETE") done.countDown()
++                            event("V11_SHELL_EVENT | $type | $detail")
++                            if (type == "V11_COMPLETE") done.countDown()
+                         })
+                     probe = p
+                     p.start(selected, captureVendorRead = false, hidOnly = true)
+                 } catch (e: Exception) {
+-                    event("V10_SHELL_PROBE_EXCEPTION | ${e.javaClass.simpleName}")
++                    event("V11_SHELL_PROBE_EXCEPTION | ${e.javaClass.simpleName}")
++                    done.countDown()
++                } catch (e: LinkageError) {
++                    event("V11_SHELL_PROBE_EXCEPTION | ${e.javaClass.simpleName}")
+                     done.countDown()
+                 }
+             }) {
+-                event("V10_SHELL_REMOTE_COMPLETE | UNKNOWN | handler 시작 실패")
++                event("V11_SHELL_REMOTE_COMPLETE | UNKNOWN | handler 시작 실패")
+                 return result()
+             }
+             val finished = done.await(180, TimeUnit.SECONDS)
+@@ -102,8 +115,8 @@ class ShellHidService @JvmOverloads constructor(private val userContext: Context
+                 try { probe?.cancel() } finally { probe = null; cleaned.countDown() }
+             }
+             cleaned.await(4, TimeUnit.SECONDS)
+-            val completed = synchronized(events) { events.any { it.startsWith("V10_SHELL_EVENT | V10_COMPLETE |") } }
+-            event("V10_SHELL_REMOTE_COMPLETE | " + when {
++            val completed = synchronized(events) { events.any { it.startsWith("V11_SHELL_EVENT | V11_COMPLETE |") } }
++            event("V11_SHELL_REMOTE_COMPLETE | " + when {
+                 cancelled.get() -> "CANCELLED"
+                 !finished -> "UNKNOWN | timeout"
+                 !completed -> "UNKNOWN | GATT 진단 완료 미확인"
+@@ -111,7 +124,10 @@ class ShellHidService @JvmOverloads constructor(private val userContext: Context
+             } + " | 실제 채널 전환 미실행")
+             return result()
+         } catch (e: Exception) {
+-            event("V10_SHELL_REMOTE_COMPLETE | UNKNOWN | ${e.javaClass.simpleName}; 실제 채널 전환 미실행")
++            event("V11_SHELL_REMOTE_COMPLETE | UNKNOWN | ${e.javaClass.simpleName}; 실제 채널 전환 미실행")
++            return result()
++        } catch (e: LinkageError) {
++            event("V11_SHELL_REMOTE_COMPLETE | UNKNOWN | ${e.javaClass.simpleName}; 실제 채널 전환 미실행")
+             return result()
+         } finally {
+             if (probe != null || completion != null) {
+diff --git a/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt b/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt
+index 5903052..b3bf747 100644
+--- a/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt
++++ b/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt
+@@ -62,7 +62,7 @@ internal class VendorGattProbe(
+     private val queue = ArrayDeque<() -> Unit>()
+     private data class Pending(val kind: String, val target: Any, val done: (Int, ByteArray) -> Unit)
+     private val timeout = Runnable {
+-        log("V10_TIMEOUT", "phase=$phase elapsedMs=${SystemClock.elapsedRealtime() - attemptStarted}")
++        log("V11_TIMEOUT", "phase=$phase elapsedMs=${SystemClock.elapsedRealtime() - attemptStarted}")
+         if (phase == "connect") retryConnection("callback 없음")
+         else finish(outcome, "시간 초과 phase=$phase; 미지원으로 단정할 수 없음")
+     }
+@@ -81,7 +81,7 @@ internal class VendorGattProbe(
+         initialReads.clear()
+         reread = false
+         mapVerified = false
+-        log("V10_START", "hidOnly=$hidOnly rawHex=$captureVendorRead; 최대 3가지 GATT 연결 모드; 확인된 HID++ 경로에서만 조회")
++        log("V11_START", "hidOnly=$hidOnly rawHex=$captureVendorRead; 최대 3가지 GATT 연결 모드; 확인된 HID++ 경로에서만 조회")
+         snapshot()
+         connectAttempt(0)
+     }
+@@ -96,9 +96,9 @@ internal class VendorGattProbe(
+                 inputManager.getInputDevice(id)?.name?.lowercase()?.replace(" ", "")
+                     ?.contains("mxmaster3s") == true
+             } ?: 0
+-            log("V10_SYSTEM_STATE", "android=${Build.VERSION.SDK_INT} bond=${d.bondState} type=${d.type} systemGatt=$state mouseInputMatches=$matching; 입력 내용 미수집")
++            log("V11_SYSTEM_STATE", "android=${Build.VERSION.SDK_INT} bond=${d.bondState} type=${d.type} systemGatt=$state mouseInputMatches=$matching; 입력 내용 미수집")
+         } catch (e: Exception) {
+-            log("V10_STATE_UNAVAILABLE", e.javaClass.simpleName)
++            log("V11_STATE_UNAVAILABLE", e.javaClass.simpleName)
+         }
+     }
+ 
+@@ -109,18 +109,18 @@ internal class VendorGattProbe(
+         attemptStarted = SystemClock.elapsedRealtime()
+         val attempt = ++serial
+         val mode = modes[index]
+-        log("V10_CONNECT_REQUEST", "attempt=${index+1}/${modes.size} mode=${mode.label} timeoutMs=${mode.timeoutMs}")
++        log("V11_CONNECT_REQUEST", "attempt=${index+1}/${modes.size} mode=${mode.label} timeoutMs=${mode.timeoutMs}")
+         try {
+             val cb = object : BluetoothGattCallback() {
+                 private fun act(g: BluetoothGatt, block: () -> Unit) {
+                     handler.post { if (serial == attempt && gatt === g) block() }
+                 }
+                 override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) = act(g) {
+-                    log("V10_CONNECT_CALLBACK", "attempt=${connectionAttempt+1} status=$status state=$newState elapsedMs=${SystemClock.elapsedRealtime()-attemptStarted}")
++                    log("V11_CONNECT_CALLBACK", "attempt=${connectionAttempt+1} status=$status state=$newState elapsedMs=${SystemClock.elapsedRealtime()-attemptStarted}")
+                     if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
+                         if (phase != "connect") return@act
+                         phase = "discover"
+-                        log("V10_CONNECTED", "mode=${mode.label}")
++                        log("V11_CONNECTED", "mode=${mode.label}")
+                         arm(15000)
+                         try {
+                             if (!g.discoverServices()) finish("UNKNOWN", "서비스 탐색 시작 실패")
+@@ -132,7 +132,7 @@ internal class VendorGattProbe(
+                 }
+                 override fun onServicesDiscovered(g: BluetoothGatt, status: Int) = act(g) {
+                     if (phase != "discover") return@act
+-                    log("V10_DISCOVERY_CALLBACK", "status=$status")
++                    log("V11_DISCOVERY_CALLBACK", "status=$status")
+                     if (status == 0) discover(g) else finish("UNKNOWN", "탐색 status=$status")
+                 }
+                 override fun onCharacteristicRead(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
+@@ -167,7 +167,7 @@ internal class VendorGattProbe(
+             gatt = target.connectGatt(app, mode.auto, cb, mode.transport, BluetoothDevice.PHY_LE_1M_MASK, handler)
+             if (gatt == null) retryConnection("connectGatt 반환 null")
+             else {
+-                log("V10_CLIENT_CREATED", "GATT client 생성됨; 연결 완료 아님")
++                log("V11_CLIENT_CREATED", "GATT client 생성됨; 연결 완료 아님")
+                 arm(mode.timeoutMs)
+             }
+         } catch (e: SecurityException) {
+@@ -178,7 +178,7 @@ internal class VendorGattProbe(
+     }
+ 
+     private fun retryConnection(reason: String) {
+-        log("V10_CONNECT_FAILED", "attempt=${connectionAttempt+1} reason=$reason")
++        log("V11_CONNECT_FAILED", "attempt=${connectionAttempt+1} reason=$reason")
+         snapshot()
+         handler.removeCallbacks(timeout)
+         // Invalidate the old callback before closing the client; do not disconnect the system HID link.
+@@ -204,14 +204,14 @@ internal class VendorGattProbe(
+     private fun discover(g: BluetoothGatt) {
+         handler.removeCallbacks(timeout)
+         phase = "services"
+-        log("V10_SERVICES", "count=${g.services.size}")
++        log("V11_SERVICES", "count=${g.services.size}")
+         for (service in g.services) {
+-            log("V10_SERVICE", "${service.uuid} | " + service.characteristics.joinToString(";") {
++            log("V11_SERVICE", "${service.uuid} | " + service.characteristics.joinToString(";") {
+                 "${it.uuid} properties=0x${it.properties.toString(16)}"
+             })
+         }
+         if (hidOnly) {
+-            log("V10_HID_ONLY", "표준 HID Report Map/Reference만 확인; vendor 특성 읽기 생략")
++            log("V11_HID_ONLY", "표준 HID Report Map/Reference만 확인; vendor 특성 읽기 생략")
+             inspectHid(g)
+             return
+         }
+@@ -375,7 +375,7 @@ internal class VendorGattProbe(
+             route.inputInstance != rx.instanceId || route.outputInstance != output?.instanceId) {
+             finish("UNKNOWN", "HID++ 입출력 Report Reference 접근 불가 또는 불완전; evidence=${routeEvidence.verdict()}"); return
+         }
+-        log("V10_ROUTE_EVIDENCE", routeEvidence.verdict().name)
++        log("V11_ROUTE_EVIDENCE", routeEvidence.verdict().name)
+         subscribe(rx, true) { ok ->
+             routeEvidence.recordInputSubscribed(rx.instanceId, ok)
+             if (!ok) finish("UNKNOWN", "HID++ 알림 구독 실패")
+@@ -448,10 +448,10 @@ internal class VendorGattProbe(
+             val info = HidppDiagnostic.hostInfoReply(v, hostIndex)
+             val error = HidppDiagnostic.hostInfoError(v, hostIndex)
+             if (info != null) {
+-                log("V10_HOST_INFO_VERIFIED", "count=${info.count} currentIndex=${info.current} channel=${info.current + 1}; 실제 전환 미실행")
++                log("V11_HOST_INFO_VERIFIED", "count=${info.count} currentIndex=${info.current} channel=${info.current + 1}; 실제 전환 미실행")
+                 finishAfterUnsubscribe("SUPPORTED", "현재 채널 확인 완료; 실제 채널 전환 미실행")
+             } else {
+-                log("V10_HOST_INFO_UNKNOWN", "GetHostInfo 응답 검증 실패 error=$error")
++                log("V11_HOST_INFO_UNKNOWN", "GetHostInfo 응답 검증 실패 error=$error")
+                 finishAfterUnsubscribe(outcome, "기능 인덱스만 확인; 현재 호스트 미확인")
+             }
+             return
+@@ -466,7 +466,7 @@ internal class VendorGattProbe(
+         } else {
+             if (!routeEvidence.recordFeatureReply(rxInstance, v)) return finish("UNKNOWN", "GetFeature 경로 검증 실패")
+             val index = routeEvidence.featureIndex() ?: return finish("UNKNOWN", "기능 인덱스 미확인")
+-            log("V10_ROUTE_EVIDENCE", routeEvidence.verdict().name)
++            log("V11_ROUTE_EVIDENCE", routeEvidence.verdict().name)
+             val result = if (index == 0) "NOT_ADVERTISED" else "SUPPORTED"
+             log("CHANGE_HOST_FEATURE", "0x1814 index=$index type=${HidppDiagnostic.u(v[4])} version=${HidppDiagnostic.u(v[5])}")
+             outcome = result
+@@ -500,7 +500,7 @@ internal class VendorGattProbe(
+         // the system mouse HID client may own the current descriptor state.
+         operation("descriptor", d, { g.readDescriptor(d) }) { status, value ->
+             val enabled = status == 0 && ExistingSubscription.matches(value, notify, indicate)
+-            log("V10_CCCD_READ", "status=$status enabled=$enabled; remote write disabled")
++            log("V11_CCCD_READ", "status=$status enabled=$enabled; remote write disabled")
+             val ok = enabled && try { g.setCharacteristicNotification(c, true) } catch (_: Exception) { false }
+             done(ok)
+         }
+@@ -510,19 +510,19 @@ internal class VendorGattProbe(
+         check(active == null)
+         active = Pending(kind, target, done)
+         phase = "operation:$kind"
+-        log("V10_OPERATION_START", "$kind target=" + when (target) {
++        log("V11_OPERATION_START", "$kind target=" + when (target) {
+             is BluetoothGattCharacteristic -> target.uuid.toString()
+             is BluetoothGattDescriptor -> target.uuid.toString()
+             else -> "unknown"
+         })
+         arm()
+         val started = try { start() } catch (e: Exception) {
+-            log(if (e is SecurityException) "V10_ACCESS_DENIED" else "V10_OP_ERROR", "$kind | ${e.javaClass.simpleName}")
++            log(if (e is SecurityException) "V11_ACCESS_DENIED" else "V11_OP_ERROR", "$kind | ${e.javaClass.simpleName}")
+             complete(kind, target, -2, byteArrayOf())
+             return
+         }
+         if (!started) {
+-            log("V10_OP_NOT_STARTED", kind)
++            log("V11_OP_NOT_STARTED", kind)
+             complete(kind, target, -1, byteArrayOf())
+         }
+     }
+@@ -544,10 +544,10 @@ internal class VendorGattProbe(
+     }
+ 
+     private fun finish(result: String, detail: String) {
+-        if (!hidOnly) log("V10_RAW_CAPTURE_SUMMARY", rawAudit.summary())
+-        log("V10_ROUTE_EVIDENCE_FINAL", routeEvidence.verdict().name)
++        if (!hidOnly) log("V11_RAW_CAPTURE_SUMMARY", rawAudit.summary())
++        log("V11_ROUTE_EVIDENCE_FINAL", routeEvidence.verdict().name)
+         log("CHANGE_HOST_RESULT", "$result | $detail")
+-        log("V10_COMPLETE", "진단 완료 · $result · 실제 채널 전환 미실행")
++        log("V11_COMPLETE", "진단 완료 · $result · 실제 채널 전환 미실행")
+         cancel()
+     }
+ 
+diff --git a/app/src/test/java/com/example/mxautoswitch/ShellAdapterGateTest.kt b/app/src/test/java/com/example/mxautoswitch/ShellAdapterGateTest.kt
+new file mode 100644
+index 0000000..f16c3ab
+--- /dev/null
++++ b/app/src/test/java/com/example/mxautoswitch/ShellAdapterGateTest.kt
+@@ -0,0 +1,70 @@
++package com.example.mxautoswitch
++
++import org.junit.Assert.*
++import org.junit.Test
++
++class ShellAdapterGateTest {
++    @Test fun existingManagerIsNeverReinitialized() {
++        var initialized = 0
++        val result = ShellAdapterGate.bootstrap({ Any() }, { initialized++ }, {})
++        assertEquals(ShellAdapterGate.Bootstrap.ALREADY_PRESENT, result)
++        assertEquals(0, initialized)
++    }
++
++    @Test fun missingManagerIsInitializedAndRechecked() {
++        var manager: Any? = null
++        var initialized = 0
++        val result = ShellAdapterGate.bootstrap({ manager }, { manager = Any(); initialized++ }, {})
++        assertEquals(ShellAdapterGate.Bootstrap.INITIALIZED, result)
++        assertEquals(1, initialized)
++    }
++
++    @Test fun unavailableGetterNeverInitializes() {
++        var initialized = 0
++        val result = ShellAdapterGate.bootstrap({ throw NoSuchMethodException() }, { initialized++ }, {})
++        assertEquals(ShellAdapterGate.Bootstrap.UNAVAILABLE, result)
++        assertEquals(0, initialized)
++    }
++
++    @Test fun failedInitializationIsNotReportedAsReady() {
++        val result = ShellAdapterGate.bootstrap({ null }, { throw SecurityException() }, {})
++        assertEquals(ShellAdapterGate.Bootstrap.STILL_ABSENT, result)
++    }
++
++    @Test fun nullAndReflectionErrorsCanFallbackToVerifiedCandidate() {
++        val logs = mutableListOf<String>()
++        var invokedLater = false
++        val options = listOf(
++            ShellAdapterGate.Candidate<String>("missing") { throw NoSuchMethodException() },
++            ShellAdapterGate.Candidate<String>("null") { null },
++            ShellAdapterGate.Candidate("wrong") { "app" },
++            ShellAdapterGate.Candidate("valid") { "shell" },
++            ShellAdapterGate.Candidate("late") { invokedLater = true; "shell" }
++        )
++        val result = ShellAdapterGate.choose(options, { it == "shell" }, logs::add)
++        assertEquals("shell", result.value)
++        assertNull(result.failure)
++        assertFalse(invokedLater)
++        assertTrue(logs.any { "NoSuchMethodException" in it })
++        assertTrue(logs.any { "result=null" in it })
++        assertTrue(logs.any { "attribution_unverified" in it })
++    }
++
++    @Test fun adapterFailureIsDistinctFromAttributionFailure() {
++        val unavailable = ShellAdapterGate.choose(
++            listOf(ShellAdapterGate.Candidate<String>("null") { null }), { true }, {})
++        assertEquals(ShellAdapterGate.Failure.ADAPTER_UNAVAILABLE, unavailable.failure)
++        val rejected = ShellAdapterGate.choose(
++            listOf(ShellAdapterGate.Candidate("wrong") { "app" }), { false }, {})
++        assertEquals(ShellAdapterGate.Failure.DEVICE_ATTRIBUTION_UNVERIFIED, rejected.failure)
++        assertNull(rejected.value)
++    }
++
++    @Test fun verificationErrorFailsClosed() {
++        val result = ShellAdapterGate.choose(
++            listOf(ShellAdapterGate.Candidate("candidate") { "device" }),
++            { throw SecurityException() }, {})
++        assertNull(result.value)
++        assertEquals(ShellAdapterGate.Failure.DEVICE_ATTRIBUTION_UNVERIFIED, result.failure)
++    }
++}
+diff --git a/scripts/emulator-smoke.sh b/scripts/emulator-smoke.sh
+index 1b1dd4e..2397f1c 100755
+--- a/scripts/emulator-smoke.sh
++++ b/scripts/emulator-smoke.sh
+@@ -2,12 +2,12 @@
+ # This test is for an isolated, freshly created CI emulator only.
+ set -euo pipefail
+ PKG=com.example.mxautoswitch
+-V9="$1"
+-V10="$2"
++V10="$1"
++V11="$2"
+ SERIAL="${ANDROID_SERIAL:-emulator-5558}"
+ [[ "$SERIAL" == emulator-* ]] || { echo "Refusing non-emulator device"; exit 1; }
+ ADB=(adb -s "$SERIAL")
+-test -f "$V9" && test -f "$V10"
++test -f "$V10" && test -f "$V11"
+ 
+ timeout 180 "${ADB[@]}" wait-for-device
+ for i in $(seq 1 100); do
+@@ -16,25 +16,25 @@ for i in $(seq 1 100); do
+ done
+ test "$(timeout 8 "${ADB[@]}" shell getprop sys.boot_completed | tr -d '\r')" = 1
+ # Verify the exact named CI AVD before performing any install or data write.
+-timeout 10 "${ADB[@]}" emu avd name | tr -d '\r' | grep -Fx mx-v10
++timeout 10 "${ADB[@]}" emu avd name | tr -d '\r' | grep -Fx mx-v11
+ timeout 10 "${ADB[@]}" shell input keyevent 82
+ timeout 15 "${ADB[@]}" shell wm size 1080x2400
+ timeout 15 "${ADB[@]}" shell wm density 420
+ 
+ tmp=$(mktemp -d)
+ trap 'rm -rf "$tmp"' EXIT
+-timeout 90 "${ADB[@]}" install -g "$V9"
+-timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=9([[:space:]]|$)'
++timeout 90 "${ADB[@]}" install -g "$V10"
++timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=10([[:space:]]|$)'
+ 
+ # Seed a synthetic fixture into the fresh emulator only, then verify exact bytes
+ # before and after updating. Never modify the actual user's files or devices.
+-printf 'timestamp,device,event,address\n"2000-01-01","fixture","V9_UPGRADE_MARKER",""\n' > "$tmp/expected.csv"
++printf 'timestamp,device,event,address\n"2000-01-01","fixture","V10_UPGRADE_MARKER",""\n' > "$tmp/expected.csv"
+ cat "$tmp/expected.csv" | timeout 15 "${ADB[@]}" shell -T "run-as $PKG sh -c 'mkdir -p files && cat > files/bluetooth_events.csv'"
+ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat files/bluetooth_events.csv > "$tmp/before.csv"
+ cmp "$tmp/expected.csv" "$tmp/before.csv"
+ 
+-timeout 90 "${ADB[@]}" install -r -g "$V10"
+-timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=10([[:space:]]|$)'
++timeout 90 "${ADB[@]}" install -r -g "$V11"
++timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=11([[:space:]]|$)'
+ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat files/bluetooth_events.csv > "$tmp/after.csv"
+ cmp "$tmp/expected.csv" "$tmp/after.csv"
+ 
+@@ -61,16 +61,16 @@ python3 - "$tmp/main.xml" "$tmp/click.txt" <<'PY'
+ import re, sys, xml.etree.ElementTree as ET
+ nodes = list(ET.parse(sys.argv[1]).getroot().iter('node'))
+ texts = [n.get('text', '') for n in nodes]
+-assert any('MX Auto Switch v10' in t for t in texts), texts
++assert any('MX Auto Switch v11' in t for t in texts), texts
+ assert any('원시 HEX 포함' in t for t in texts), texts
+ assert any('원시 HEX 제외' in t for t in texts), texts
+-button = next((n for n in nodes if 'v10 shizuku hid 진단' in n.get('text', '').casefold()), None)
++button = next((n for n in nodes if 'v11 shizuku hid 진단' in n.get('text', '').casefold()), None)
+ assert button is not None, texts
+ bounds = [int(x) for x in re.findall(r'\d+', button.get('bounds', ''))]
+ assert len(bounds) == 4 and bounds[2] > bounds[0] and bounds[3] > bounds[1], bounds
+ with open(sys.argv[2], 'w') as f:
+     f.write(f'{(bounds[0] + bounds[2])//2} {(bounds[1] + bounds[3])//2}\n')
+-print('PASS: V10 main activity, both explicit HEX controls and Shizuku HID diagnostic button visible')
++print('PASS: V11 main activity, both explicit HEX controls and Shizuku HID diagnostic button visible')
+ PY
+ read -r x y < "$tmp/click.txt"
+ timeout 10 "${ADB[@]}" shell input tap "$x" "$y"
+@@ -85,4 +85,4 @@ texts = [n.get('text', '') for n in nodes]
+ assert any('Shizuku 실행/권한 확인 필요' in t or '블루투스 권한' in t for t in texts), texts
+ print('PASS: Shizuku button displays unavailable/permission-required status without a crash or real HID hardware')
+ PY
+-echo 'PASS: exact V9 install, signed V10 upgrade, byte-for-byte CSV retention, version, launch and UI smoke'
++echo 'PASS: exact V10 install, signed V11 upgrade, byte-for-byte CSV retention, version, launch and UI smoke'
