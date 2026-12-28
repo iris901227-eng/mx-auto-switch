@@ -24,9 +24,9 @@ jobs:
           set -euo pipefail
           echo 'c2db63b23eeb832820ec142dcba0a8d44acc1ee2ff140758652cc96eae22f6f9  MX-Auto-Switch-Android-Diagnostic-v9.zip' | sha256sum --check
           unzip -q MX-Auto-Switch-Android-Diagnostic-v9.zip -d source
-          cd source
-          git apply --check ../patches/v10.patch
-          git apply ../patches/v10.patch
+          git apply --check --directory=source patches/v10.patch
+          git apply --directory=source patches/v10.patch
+          grep -F 'versionCode 10' source/app/build.gradle
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -109,9 +109,9 @@ jobs:
           set -euo pipefail
           echo 'c2db63b23eeb832820ec142dcba0a8d44acc1ee2ff140758652cc96eae22f6f9  MX-Auto-Switch-Android-Diagnostic-v9.zip' | sha256sum --check
           unzip -q MX-Auto-Switch-Android-Diagnostic-v9.zip -d source
-          cd source
-          git apply --check ../patches/v10.patch
-          git apply ../patches/v10.patch
+          git apply --check --directory=source patches/v10.patch
+          git apply --directory=source patches/v10.patch
+          grep -F 'versionCode 10' source/app/build.gradle
       - uses: actions/download-artifact@v4
         with:
           name: mx-auto-switch-v10-signed-apk
