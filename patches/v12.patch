@@ -24,7 +24,7 @@ index eb29aff..a7f8769 100644
 +    String returnToLaptop(String address) = 3;
  }
 diff --git a/app/src/main/java/com/example/mxautoswitch/BluetoothMonitorService.kt b/app/src/main/java/com/example/mxautoswitch/BluetoothMonitorService.kt
-index 0e9ad0f..7a0b539 100644
+index 0e9ad0f..9321aee 100644
 --- a/app/src/main/java/com/example/mxautoswitch/BluetoothMonitorService.kt
 +++ b/app/src/main/java/com/example/mxautoswitch/BluetoothMonitorService.kt
 @@ -5,6 +5,11 @@ import android.app.NotificationChannel
@@ -127,17 +127,7 @@ index 0e9ad0f..7a0b539 100644
          createNotificationChannel()
          val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
              .setContentTitle("MX Auto Switch 진단 중")
-@@ -61,12 +129,17 @@ class BluetoothMonitorService : Service() {
-         try {
-             val adapter = getSystemService(android.bluetooth.BluetoothManager::class.java)?.adapter
-             adapter?.bondedDevices?.forEach { device ->
-+                if (address == keyboardAddress) {
-+                    keyboardAcl = intent.action == BluetoothDevice.ACTION_ACL_CONNECTED
-+                    evaluate()
-+                }
-                 val name = device.name.orEmpty()
-                 if (isTargetDevice(name)) pairedTargets[device.address] = name
-             }
+@@ -67,6 +135,7 @@ class BluetoothMonitorService : Service() {
          } catch (_: SecurityException) {}
          LogStore.append(this, "진단 서비스", "MONITOR_STARTED", "")
          val filter = IntentFilter().apply {
@@ -145,7 +135,7 @@ index 0e9ad0f..7a0b539 100644
              addAction(BluetoothDevice.ACTION_ACL_CONNECTED)
              addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED)
          }
-@@ -74,9 +147,26 @@ class BluetoothMonitorService : Service() {
+@@ -74,9 +143,26 @@ class BluetoothMonitorService : Service() {
          receiverRegistered = true
      }
  
@@ -173,7 +163,7 @@ index 0e9ad0f..7a0b539 100644
          if (receiverRegistered) unregisterReceiver(bluetoothReceiver)
          LogStore.append(this, "진단 서비스", "MONITOR_STOPPED", "")
          super.onDestroy()
-@@ -104,6 +194,11 @@ class BluetoothMonitorService : Service() {
+@@ -104,6 +190,11 @@ class BluetoothMonitorService : Service() {
              ContextCompat.startForegroundService(context, Intent(context, BluetoothMonitorService::class.java))
          }
  
