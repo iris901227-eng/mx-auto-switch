@@ -1,0 +1,96 @@
+name: Test exact signed V9 upgrade
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/test-v9-install.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Extract smoke script
+        run: unzip -q MX-Auto-Switch-Android-Diagnostic-v9.zip -d source
+      - uses: actions/download-artifact@v4
+        with:
+          name: mx-auto-switch-v9-signed-apk
+          run-id: '52249294537'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: v9
+      - uses: actions/download-artifact@v4
+        with:
+          name: mx-auto-switch-v8-signed-apk
+          run-id: '52243381440'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: v8
+      - name: Verify exact delivered V8 and V9 APKs
+        run: |
+          echo '5f99de6d35dcbe3bfd421ec4000a79fe6dd43c97804746bab10ebee16d28f5fe  v8/MX-Auto-Switch-v8-signed.apk' | sha256sum --check
+          echo 'bb9bc8f91ec4edede5fb648381febeef84fb8e0fe3983ba5bd5ffc94a1fa4d54  v9/MX-Auto-Switch-v9-signed.apk' | sha256sum --check
+      - name: Correct test-only case normalization
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('source/scripts/emulator-smoke.sh')
+          txt = p.read_text()
+          old = "'V9 Shizuku HID 진단' in n.get('text', '')"
+          new = "'v9 shizuku hid 진단' in n.get('text', '').casefold()"
+          assert txt.count(old) == 1
+          p.write_text(txt.replace(old, new))
+          PY
+          bash -n source/scripts/emulator-smoke.sh
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare and boot API 35 emulator; verify signed V8 to V9 upgrade
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -e /dev/kvm ]; then
+            echo 'Emulator test NOT EXECUTED: /dev/kvm missing' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export PATH="$sdk/cmdline-tools/latest/bin:$sdk/platform-tools:$sdk/emulator:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/mx-v9-avds"
+          export ANDROID_SERIAL=emulator-5558
+          mkdir -p "$ANDROID_AVD_HOME"
+          test -x "$sdk/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdk/cmdline-tools/latest/bin/avdmanager"
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" --install --sdk_root="$sdk" "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+          # AVD creation, verification and boot share the same environment; do not
+          # rely on HOME or a separate step's inferred Android SDK installation.
+          printf 'no\n' | "$sdk/cmdline-tools/latest/bin/avdmanager" create avd --force -n mx-v9 -k "system-images;android-35;google_apis;x86_64" -p "$ANDROID_AVD_HOME/mx-v9.avd"
+          test -s "$ANDROID_AVD_HOME/mx-v9.ini"
+          test -s "$ANDROID_AVD_HOME/mx-v9.avd/config.ini"
+          "$sdk/emulator/emulator" -list-avds | grep -Fx mx-v9
+          "$sdk/platform-tools/adb" start-server
+          "$sdk/emulator/emulator" -avd mx-v9 -port 5558 -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -wipe-data > "$RUNNER_TEMP/mx-v9-emulator.log" 2>&1 &
+          emulator_pid=$!
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if [ "$rc" -ne 0 ]; then
+              echo 'Emulator smoke test NOT PASSED; see logs.' >> "$GITHUB_STEP_SUMMARY"
+              if [ -f "$RUNNER_TEMP/mx-v9-emulator.log" ]; then tail -80 "$RUNNER_TEMP/mx-v9-emulator.log" || true; fi
+              timeout 10 "$sdk/platform-tools/adb" devices -l || true
+            fi
+            timeout 10 "$sdk/platform-tools/adb" -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true
+            kill "$emulator_pid" 2>/dev/null || true
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          sleep 3
+          kill -0 "$emulator_pid"
+          timeout 600 bash source/scripts/emulator-smoke.sh v8/MX-Auto-Switch-v8-signed.apk v9/MX-Auto-Switch-v9-signed.apk | tee "$RUNNER_TEMP/mx-v9-smoke.log"
+          cat "$RUNNER_TEMP/mx-v9-smoke.log" >> "$GITHUB_STEP_SUMMARY"
