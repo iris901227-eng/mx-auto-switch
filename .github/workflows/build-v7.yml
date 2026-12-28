@@ -1,0 +1,125 @@
+name: Build MX Auto Switch v7 APK (fixed signature)
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'MX-Auto-Switch-Android-Diagnostic-v7.zip'
+      - '.github/workflows/build-v7.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Extract v7 diagnostic source
+        run: unzip -q MX-Auto-Switch-Android-Diagnostic-v7.zip -d source
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check Android SDK 35
+        run: |
+          if [ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ] || [ ! -d "$ANDROID_HOME/build-tools/35.0.0" ]; then
+            sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+          fi
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Test and build debug APK
+        working-directory: source
+        run: gradle --no-daemon testDebugUnitTest assembleDebug
+      - name: Verify automated test results
+        working-directory: source
+        run: |
+          python3 - <<'PYTHON'
+          import glob, xml.etree.ElementTree as ET
+          suites = [ET.parse(p).getroot() for p in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')]
+          tests = sum(int(s.get('tests', 0)) for s in suites)
+          failures = sum(int(s.get('failures', 0)) + int(s.get('errors', 0)) + int(s.get('skipped', 0)) for s in suites)
+          assert tests >= 15 and failures == 0, (tests, failures)
+          print(f'PASS: {tests} tests; {failures} failed or skipped')
+          import os
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write(f'## Unit tests: {tests} passed; {failures} failed/skipped\n')
+          PYTHON
+      - name: Sign APK using permanent app key and verify certificate
+        shell: bash
+        env:
+          MX_KEYSTORE_B64: ${{ secrets.MX_SIGNING_KEYSTORE_B64 }}
+          MX_KEY_PASSWORD: ${{ secrets.MX_SIGNING_PASSWORD }}
+          EXPECTED_SHA256: b111f202442137554f991224e70f3c3d54e34105e3c9b23fa70e3319102702e1
+        run: |
+          set -euo pipefail
+          test -n "$MX_KEYSTORE_B64"
+          test -n "$MX_KEY_PASSWORD"
+          umask 077
+          ks=$(mktemp "$RUNNER_TEMP/mx-signing.XXXXXX")
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$MX_KEYSTORE_B64" | base64 --decode > "$ks"
+          unset MX_KEYSTORE_B64
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          out=MX-Auto-Switch-v7-signed.apk
+          "$signer" sign --ks "$ks" --ks-type PKCS12 --ks-key-alias mx-auto-switch --ks-pass env:MX_KEY_PASSWORD --key-pass env:MX_KEY_PASSWORD --v4-signing-enabled false --out "$out" source/app/build/outputs/apk/debug/app-debug.apk
+          unset MX_KEY_PASSWORD
+          "$signer" verify --verbose --print-certs "$out" | tee "$RUNNER_TEMP/mx-cert.txt"
+          actual=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/mx-cert.txt")
+          test "$actual" = "$EXPECTED_SHA256"
+          test "$(grep -c '^Signer #[0-9]* certificate SHA-256 digest:' "$RUNNER_TEMP/mx-cert.txt")" -eq 1
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$out" | grep "package: name='com.example.mxautoswitch' versionCode='7'"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mx-auto-switch-v7-signed-apk
+          path: MX-Auto-Switch-v7-signed.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  emulator-smoke:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Extract smoke script
+        run: unzip -q MX-Auto-Switch-Android-Diagnostic-v7.zip -d source
+      - uses: actions/download-artifact@v4
+        with:
+          name: mx-auto-switch-v7-signed-apk
+          path: v7
+      - uses: actions/download-artifact@v4
+        with:
+          name: mx-auto-switch-v6-signed-apk
+          run-id: '52236475934'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: v6
+      - name: Check emulator acceleration
+        id: kvm
+        shell: bash
+        run: |
+          if [ -e /dev/kvm ]; then
+            sudo chmod 666 /dev/kvm
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            echo "Emulator test not executed: no /dev/kvm" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Install and boot API 35 emulator
+        if: steps.kvm.outputs.available == 'true'
+        run: |
+          sdkmanager --install "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+          echo no | avdmanager create avd --force -n mx-v7 -k "system-images;android-35;google_apis;x86_64"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd mx-v7 -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -wipe-data > "$RUNNER_TEMP/emulator.log" 2>&1 &
+      - name: Upgrade and launch smoke test
+        if: steps.kvm.outputs.available == 'true'
+        run: |
+          bash source/scripts/emulator-smoke.sh v6/MX-Auto-Switch-v6-signed.apk v7/MX-Auto-Switch-v7-signed.apk | tee "$RUNNER_TEMP/mx-smoke.log"
+          cat "$RUNNER_TEMP/mx-smoke.log" >> "$GITHUB_STEP_SUMMARY"
