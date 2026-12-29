@@ -1,0 +1,201 @@
+name: Build MX Auto Switch v17 APK (fixed signature)
+on:
+  workflow_dispatch:
+  push:
+    branches: [v17-development]
+    paths:
+      - 'patches/v17.patch'
+      - '.github/workflows/build-v17.yml'
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    if: github.ref == 'refs/heads/v17-development'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Extract V17 diagnostic source
+        run: |
+          set -euo pipefail
+          echo 'c2db63b23eeb832820ec142dcba0a8d44acc1ee2ff140758652cc96eae22f6f9  MX-Auto-Switch-Android-Diagnostic-v9.zip' | sha256sum --check
+          unzip -q MX-Auto-Switch-Android-Diagnostic-v9.zip -d source
+          git apply --check --directory=source patches/v10.patch
+          git apply --directory=source patches/v10.patch
+          git apply --check --directory=source patches/v11.patch
+          git apply --directory=source patches/v11.patch
+          git apply --check --directory=source patches/v12.patch
+          git apply --directory=source patches/v12.patch
+          git apply --check --directory=source patches/v13.patch
+          git apply --directory=source patches/v13.patch
+          git apply --check --directory=source patches/v14.patch
+          git apply --directory=source patches/v14.patch
+          git apply --check --directory=source patches/v15.patch
+          git apply --directory=source patches/v15.patch
+          git apply --check --directory=source patches/v16.patch
+          git apply --directory=source patches/v16.patch
+          git apply --check --directory=source patches/v17.patch
+          git apply --directory=source patches/v17.patch
+          grep -F 'versionCode 17' source/app/build.gradle
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check Android SDK 35
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -f "$ANDROID_HOME/platforms/android-35/android.jar" ] || [ ! -d "$ANDROID_HOME/build-tools/35.0.0" ]; then
+            sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
+          fi
+          test -f "$ANDROID_HOME/platforms/android-35/android.jar"
+          test -x "$ANDROID_HOME/build-tools/35.0.0/apksigner"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Test and build debug APK
+        working-directory: source
+        run: gradle --no-daemon testDebugUnitTest assembleDebug
+      - name: Verify automated test results
+        working-directory: source
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import glob, os, xml.etree.ElementTree as ET
+          paths = glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')
+          assert paths, 'JUnit reports missing'
+          suites = [ET.parse(p).getroot() for p in paths]
+          tests = sum(int(s.get('tests', 0)) for s in suites)
+          failures = sum(int(s.get('failures', 0)) + int(s.get('errors', 0)) + int(s.get('skipped', 0)) for s in suites)
+          assert tests >= 62 and failures == 0, (tests, failures)
+          print(f'PASS: {tests} tests; {failures} failed or skipped')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a') as f:
+              f.write(f'## Unit tests: {tests} passed; {failures} failed/skipped\n')
+          PY
+      - name: Sign APK using permanent app key and verify certificate
+        shell: bash
+        env:
+          MX_KEYSTORE_B64: ${{ secrets.MX_SIGNING_KEYSTORE_B64 }}
+          MX_KEY_PASSWORD: ${{ secrets.MX_SIGNING_PASSWORD }}
+          EXPECTED_SHA256: b111f202442137554f991224e70f3c3d54e34105e3c9b23fa70e3319102702e1
+        run: |
+          set -euo pipefail
+          test -n "$MX_KEYSTORE_B64"
+          test -n "$MX_KEY_PASSWORD"
+          umask 077
+          ks=$(mktemp "$RUNNER_TEMP/mx-signing.XXXXXX")
+          trap 'rm -f "$ks"' EXIT
+          printf '%s' "$MX_KEYSTORE_B64" | base64 --decode > "$ks"
+          unset MX_KEYSTORE_B64
+          signer="$ANDROID_HOME/build-tools/35.0.0/apksigner"
+          out=MX-Auto-Switch-v17-signed.apk
+          "$signer" sign --ks "$ks" --ks-type PKCS12 --ks-key-alias mx-auto-switch --ks-pass env:MX_KEY_PASSWORD --key-pass env:MX_KEY_PASSWORD --v4-signing-enabled false --out "$out" source/app/build/outputs/apk/debug/app-debug.apk
+          unset MX_KEY_PASSWORD
+          "$signer" verify --verbose --print-certs "$out" | tee "$RUNNER_TEMP/mx-cert.txt"
+          actual=$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' "$RUNNER_TEMP/mx-cert.txt")
+          test "$actual" = "$EXPECTED_SHA256"
+          test "$(grep -c '^Signer #[0-9]* certificate SHA-256 digest:' "$RUNNER_TEMP/mx-cert.txt")" -eq 1
+          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$out" > "$RUNNER_TEMP/mx-badging.txt"
+          grep "package: name='com.example.mxautoswitch' versionCode='17'" "$RUNNER_TEMP/mx-badging.txt"
+          sha256sum "$out" | tee "$RUNNER_TEMP/mx-apk-sha256.txt"
+          cat "$RUNNER_TEMP/mx-apk-sha256.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mx-auto-switch-v17-signed-apk
+          path: MX-Auto-Switch-v17-signed.apk
+          if-no-files-found: error
+          retention-days: 30
+
+  emulator-smoke:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Extract smoke script
+        run: |
+          set -euo pipefail
+          echo 'c2db63b23eeb832820ec142dcba0a8d44acc1ee2ff140758652cc96eae22f6f9  MX-Auto-Switch-Android-Diagnostic-v9.zip' | sha256sum --check
+          unzip -q MX-Auto-Switch-Android-Diagnostic-v9.zip -d source
+          git apply --check --directory=source patches/v10.patch
+          git apply --directory=source patches/v10.patch
+          git apply --check --directory=source patches/v11.patch
+          git apply --directory=source patches/v11.patch
+          git apply --check --directory=source patches/v12.patch
+          git apply --directory=source patches/v12.patch
+          git apply --check --directory=source patches/v13.patch
+          git apply --directory=source patches/v13.patch
+          git apply --check --directory=source patches/v14.patch
+          git apply --directory=source patches/v14.patch
+          git apply --check --directory=source patches/v15.patch
+          git apply --directory=source patches/v15.patch
+          git apply --check --directory=source patches/v16.patch
+          git apply --directory=source patches/v16.patch
+          git apply --check --directory=source patches/v17.patch
+          git apply --directory=source patches/v17.patch
+          grep -F 'versionCode 17' source/app/build.gradle
+      - uses: actions/download-artifact@v4
+        with:
+          name: mx-auto-switch-v17-signed-apk
+          path: v17
+      - uses: actions/download-artifact@v4
+        with:
+          name: mx-auto-switch-v16-signed-apk
+          run-id: '52424746743'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: v16
+      - name: Verify exact delivered V16 APK
+        run: echo '0469445ee4c54f6d468a984e7dfc65cf88e0732e60b0f960720e4317bf7b18d6  v16/MX-Auto-Switch-v16-signed.apk' | sha256sum --check
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare and boot API 35 emulator; verify signed V16 to V17 upgrade
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -e /dev/kvm ]; then
+            echo 'Emulator test NOT EXECUTED: /dev/kvm missing' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export PATH="$sdk/cmdline-tools/latest/bin:$sdk/platform-tools:$sdk/emulator:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/mx-v17-avds"
+          export ANDROID_SERIAL=emulator-5558
+          mkdir -p "$ANDROID_AVD_HOME"
+          test -x "$sdk/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdk/cmdline-tools/latest/bin/avdmanager"
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" --install --sdk_root="$sdk" "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+          # AVD creation, verification and boot share the same environment; do not
+          # rely on HOME or a separate step's inferred Android SDK installation.
+          printf 'no\n' | "$sdk/cmdline-tools/latest/bin/avdmanager" create avd --force -n mx-v17 -k "system-images;android-35;google_apis;x86_64" -p "$ANDROID_AVD_HOME/mx-v17.avd"
+          test -s "$ANDROID_AVD_HOME/mx-v17.ini"
+          test -s "$ANDROID_AVD_HOME/mx-v17.avd/config.ini"
+          "$sdk/emulator/emulator" -list-avds | grep -Fx mx-v17
+          "$sdk/platform-tools/adb" start-server
+          "$sdk/emulator/emulator" -avd mx-v17 -port 5558 -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -wipe-data > "$RUNNER_TEMP/mx-v17-emulator.log" 2>&1 &
+          emulator_pid=$!
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if [ "$rc" -ne 0 ]; then
+              echo 'Emulator smoke test NOT PASSED; see logs.' >> "$GITHUB_STEP_SUMMARY"
+              if [ -f "$RUNNER_TEMP/mx-v17-emulator.log" ]; then tail -80 "$RUNNER_TEMP/mx-v17-emulator.log" || true; fi
+              timeout 10 "$sdk/platform-tools/adb" devices -l || true
+            fi
+            timeout 10 "$sdk/platform-tools/adb" -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true
+            kill "$emulator_pid" 2>/dev/null || true
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          sleep 3
+          kill -0 "$emulator_pid"
+          timeout 600 bash source/scripts/emulator-smoke.sh v16/MX-Auto-Switch-v16-signed.apk v17/MX-Auto-Switch-v17-signed.apk | tee "$RUNNER_TEMP/mx-v17-smoke.log"
+          cat "$RUNNER_TEMP/mx-v17-smoke.log" >> "$GITHUB_STEP_SUMMARY"
