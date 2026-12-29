@@ -48,8 +48,8 @@ jobs:
           git apply --check --directory=source patches/v21.patch
           git apply --directory=source patches/v21.patch
           git apply --check --directory=source patches/v22.patch
-          git apply --check --directory=source patches/v23.patch
           git apply --directory=source patches/v22.patch
+          git apply --check --directory=source patches/v23.patch
           git apply --directory=source patches/v23.patch
           grep -F 'versionCode 23' source/app/build.gradle
       - uses: actions/setup-java@v4
@@ -159,8 +159,8 @@ jobs:
           git apply --check --directory=source patches/v21.patch
           git apply --directory=source patches/v21.patch
           git apply --check --directory=source patches/v22.patch
-          git apply --check --directory=source patches/v23.patch
           git apply --directory=source patches/v22.patch
+          git apply --check --directory=source patches/v23.patch
           git apply --directory=source patches/v23.patch
           grep -F 'versionCode 23' source/app/build.gradle
       - uses: actions/download-artifact@v4
