@@ -1,0 +1,641 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index e798253..53df5bf 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -21,8 +21,8 @@ android {
+         applicationId 'com.example.mxautoswitch'
+         minSdk 26
+         targetSdk 35
+-        versionCode 13
+-        versionName '13.0.0'
++        versionCode 14
++        versionName '14.0.0'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/example/mxautoswitch/BluetoothMonitorService.kt b/app/src/main/java/com/example/mxautoswitch/BluetoothMonitorService.kt
+index f9f90ba..f69320f 100644
+--- a/app/src/main/java/com/example/mxautoswitch/BluetoothMonitorService.kt
++++ b/app/src/main/java/com/example/mxautoswitch/BluetoothMonitorService.kt
+@@ -8,6 +8,8 @@ import android.bluetooth.BluetoothDevice
+ import android.bluetooth.BluetoothAdapter
+ import android.bluetooth.BluetoothManager
+ import android.hardware.input.InputManager
++import com.example.mxautoswitch.DeviceIdentity.Presence
++import com.example.mxautoswitch.DeviceIdentity.Role
+ import android.os.Handler
+ import android.os.Looper
+ import android.content.BroadcastReceiver
+@@ -28,6 +30,8 @@ class BluetoothMonitorService : Service() {
+     private var trigger = ReturnTrigger()
+     private val acl = mutableMapOf<String, Boolean>()
+     private var armedUntil = 0L
++    private var keyDisconnectAt = 0L
++    private var lastPresence: Pair<Presence, Presence>? = null
+     private val tick = object : Runnable {
+         override fun run() {
+             if (armed || shell.isActive) {
+@@ -42,7 +46,7 @@ class BluetoothMonitorService : Service() {
+     }
+     private fun publish(message: String) {
+         returnStatus = message
+-        LogStore.append(this, "MX Auto Switch", "V13_AUTO_STATUS | $message", mouseAddress)
++        LogStore.append(this, "MX Auto Switch", "V14_AUTO_STATUS | $message", mouseAddress)
+         getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID,
+             NotificationCompat.Builder(this, CHANNEL_ID).setContentTitle("MX Auto Switch")
+                 .setContentText(message).setSmallIcon(android.R.drawable.ic_dialog_info).setOngoing(true).build())
+@@ -52,9 +56,9 @@ class BluetoothMonitorService : Service() {
+     private val adapter get() = getSystemService(BluetoothManager::class.java)?.adapter
+     private val settle = Runnable {
+         val state = presence()
+-        if (armed && trigger.consume(state.first, state.second, bluetoothOn())) {
++        if (armed && android.os.SystemClock.elapsedRealtime() < armedUntil && trigger.consume(state.first != Presence.DISCONNECTED, state.second == Presence.CONNECTED, bluetoothOn() && state.first != Presence.UNKNOWN)) {
+             armed = false
+-            LogStore.append(this, "MX Mechanical", "V13_AUTO_TRIGGER | keyboard disappeared; channel/intent unknown; one-shot", keyboardAddress)
++            LogStore.append(this, "MX Mechanical", "V14_AUTO_TRIGGER | keyboard disappeared; channel/intent unknown; one-shot", keyboardAddress)
+             val permissions = ShizukuProbe.inspect(this)
+             if (permissions.contains("service=ADB_SHELL") && permissions.contains("shellConnect=true") &&
+                 permissions.contains("shellPrivileged=true") && !shell.isBusy) {
+@@ -71,39 +75,41 @@ class BluetoothMonitorService : Service() {
+         override fun onInputDeviceChanged(id: Int) = evaluate()
+     }
+     private fun bluetoothOn() = try { adapter?.state == BluetoothAdapter.STATE_ON } catch (_: Exception) { false }
+-    private fun norm(s: String?) = s.orEmpty().lowercase().replace(" ", "")
+-    private fun matchesInput(name: String): Boolean {
+-        val manager = inputManager ?: return false
+-        return manager.inputDeviceIds.any { id ->
+-            val d = manager.getInputDevice(id)
+-            d != null && !d.isVirtual && norm(d.name).contains(name)
+-        }
+-    }
+-    private fun presence(): Pair<Boolean, Boolean> = try {
+-        val devices = adapter?.bondedDevices.orEmpty()
+-        val keys = devices.filter { norm(it.name).contains("mxmechanical") }
+-        val mice = devices.filter { norm(it.name).contains("mxmaster3s") }
+-        // InputManager does not expose public BT address. Reject ambiguous bonded identities.
+-        val k = keys.size == 1 && keys.single().address == keyboardAddress &&
+-            (acl[keyboardAddress] ?: matchesInput("mxmechanical"))
+-        val m = mice.size == 1 && mice.single().address == mouseAddress &&
+-            (acl[mouseAddress] ?: matchesInput("mxmaster3s"))
+-        k to m
+-    } catch (_: Exception) { false to false }
++    private fun presence(): Pair<Presence, Presence> = try {
++        val devices = LiveDevices.snapshot(this)
++        val keys = DeviceIdentity.targets(devices, Role.KEYBOARD)
++        val mice = DeviceIdentity.targets(devices, Role.MOUSE)
++        DeviceIdentity.presence(keyboardAddress, keys, acl[keyboardAddress], LiveDevices.keyboardInput(this), Role.KEYBOARD) to
++            DeviceIdentity.presence(mouseAddress, mice, acl[mouseAddress], null, Role.MOUSE)
++    } catch (_: Exception) { Presence.UNKNOWN to Presence.UNKNOWN }
++
+     private fun evaluate() {
+         if (!armed && !shell.isActive) return
+-        val (keyboard, mouse) = presence()
++        val state = presence()
++        if (state != lastPresence) {
++            LogStore.append(this, "MX Auto Switch", "V14_PRESENCE | keyboard=$keyboardAddress ${state.first}; mouse=$mouseAddress ${state.second}", mouseAddress)
++            lastPresence = state
++        }
++        val keyboard = state.first == Presence.CONNECTED
++        val mouse = state.second == Presence.CONNECTED
++        val known = state.first != Presence.UNKNOWN
+         val on = bluetoothOn()
+-        if (shell.isActive && (keyboard || !on)) shell.cancel()
++        if (shell.isActive && (keyboard || !on || !known)) shell.cancel()
+         if (!armed) return
+-        if (keyboard || !mouse || !on) handler.removeCallbacks(settle)
+-        if (trigger.observe(keyboard, mouse, on)) {
++        if (keyboard || !mouse || !on || !known) handler.removeCallbacks(settle)
++        // A fresh, exact ACL departure can precede GATT/InputManager updates.
++        // Tolerate at most three seconds of conflicting keyboard evidence, never consume it.
++        if (!known && on && mouse && acl[keyboardAddress] == false && keyDisconnectAt > 0 &&
++            android.os.SystemClock.elapsedRealtime() - keyDisconnectAt < 3000L &&
++            returnStatus == "자동 복귀 대기 중 · 키보드 1번을 누르세요") return
++        if (trigger.observe(keyboard, mouse, on && known)) {
+             publish("키보드 연결 해제 감지 · 1.5초 확인 중")
+             handler.postDelayed(settle, 1500)
+         } else if (keyboard && mouse && on && returnStatus != "자동 복귀 대기 중 · 키보드 1번을 누르세요") {
+             publish("자동 복귀 대기 중 · 키보드 1번을 누르세요")
+-        } else if (!mouse && returnStatus != "마우스 연결 대기 · 두 기기를 휴대폰 채널 2에 연결하세요") {
+-            publish("마우스 연결 대기 · 두 기기를 휴대폰 채널 2에 연결하세요")
++        } else if (!mouse || !known) {
++            val message = "선택 장치 연결 확인 대기 · 두 기기를 휴대폰 채널 2에 연결하세요"
++            if (returnStatus != message) publish(message)
+         }
+     }
+     private val pairedTargets = mutableMapOf<String, String>()
+@@ -131,6 +137,8 @@ class BluetoothMonitorService : Service() {
+                     if (isTargetDevice(name)) pairedTargets[address] = name
+                     val event = if (intent.action == BluetoothDevice.ACTION_ACL_CONNECTED) "CONNECTED" else "DISCONNECTED"
+                     acl[address] = intent.action == BluetoothDevice.ACTION_ACL_CONNECTED
++                    if (address == keyboardAddress) keyDisconnectAt =
++                        if (acl[address] == false) android.os.SystemClock.elapsedRealtime() else 0L
+                     LogStore.append(this@BluetoothMonitorService, name, event, address)
+                     if (address == keyboardAddress || address == mouseAddress) evaluate()
+                 }
+@@ -180,10 +188,12 @@ class BluetoothMonitorService : Service() {
+             keyboardAddress = intent.getStringExtra("keyboard").orEmpty()
+             mouseAddress = intent.getStringExtra("mouse").orEmpty()
+             trigger = ReturnTrigger()
++            lastPresence = null
++            keyDisconnectAt = 0L
+             val (keyboard, mouse) = presence()
+             armed = bluetoothOn() && !shell.isBusy
+             armedUntil = android.os.SystemClock.elapsedRealtime() + 10 * 60 * 1000L
+-            LogStore.append(this, "MX Mechanical", "V13_AUTO_ARM | armed=$armed keyboard=$keyboard mouse=$mouse", keyboardAddress)
++            LogStore.append(this, "MX Mechanical", "V14_AUTO_ARM | armed=$armed keyboard=$keyboard mouse=$mouse", keyboardAddress)
+             publish(if (armed) "자동 복귀 준비 · 두 기기의 휴대폰 연결 확인" else "자동 복귀 준비 실패 · 블루투스/다른 작업 확인")
+             handler.removeCallbacks(tick)
+             if (armed) { evaluate(); handler.postDelayed(tick, 500) }
+@@ -205,8 +215,7 @@ class BluetoothMonitorService : Service() {
+     override fun onBind(intent: Intent?): IBinder? = null
+ 
+     private fun isTargetDevice(name: String): Boolean {
+-        val n = name.lowercase().replace(" ", "")
+-        return n.contains("mxmechanical") || n.contains("mxmaster3s")
++        return DeviceIdentity.role(name) != null
+     }
+ 
+     private fun createNotificationChannel() {
+diff --git a/app/src/main/java/com/example/mxautoswitch/DeviceIdentity.kt b/app/src/main/java/com/example/mxautoswitch/DeviceIdentity.kt
+new file mode 100644
+index 0000000..d36dd85
+--- /dev/null
++++ b/app/src/main/java/com/example/mxautoswitch/DeviceIdentity.kt
+@@ -0,0 +1,30 @@
++package com.example.mxautoswitch
++
++/** Identity and evidence are deliberately separate: a paired device is not a live connection. */
++internal object DeviceIdentity {
++    enum class Role { KEYBOARD, MOUSE }
++    enum class Presence { CONNECTED, DISCONNECTED, UNKNOWN }
++    data class Candidate(val address: String, val name: String, val gatt: Boolean?)
++    fun role(name: String?): Role? = when (name.orEmpty().lowercase(java.util.Locale.ROOT).filter { it.isLetterOrDigit() }) {
++        "mxmechanical", "mxmchncl" -> Role.KEYBOARD
++        "mxmaster3s" -> Role.MOUSE
++        else -> null
++    }
++    fun targets(devices: List<Candidate>, targetRole: Role) =
++        devices.filter { role(it.name) == targetRole }.distinctBy { it.address }.sortedBy { it.address }
++    /** A single live exact address wins; otherwise require explicit selection if ambiguous. */
++    fun preferred(candidates: List<Candidate>): Candidate? =
++        candidates.filter { it.gatt == true }.singleOrNull() ?: candidates.singleOrNull()
++
++    fun presence(selected: String, candidates: List<Candidate>, acl: Boolean?, keyboardInput: Boolean?, role: Role): Presence {
++        val target = candidates.singleOrNull { it.address == selected } ?: return Presence.UNKNOWN
++        // Conflicting address-level evidence is unknown, not a trigger.
++        if (acl == false && (target.gatt == true || (role == Role.KEYBOARD && candidates.size == 1 && keyboardInput == true))) return Presence.UNKNOWN
++        if (role == Role.MOUSE && acl == true && target.gatt == false) return Presence.UNKNOWN
++        if (acl == true || target.gatt == true) return Presence.CONNECTED
++        if (acl == false) return Presence.DISCONNECTED
++        if (role == Role.KEYBOARD && candidates.size == 1)
++            return if (keyboardInput == true) Presence.CONNECTED else if (keyboardInput == false && target.gatt == false) Presence.DISCONNECTED else Presence.UNKNOWN
++        return if (target.gatt == false) Presence.DISCONNECTED else Presence.UNKNOWN
++    }
++}
+diff --git a/app/src/main/java/com/example/mxautoswitch/LiveDevices.kt b/app/src/main/java/com/example/mxautoswitch/LiveDevices.kt
+new file mode 100644
+index 0000000..ce7b560
+--- /dev/null
++++ b/app/src/main/java/com/example/mxautoswitch/LiveDevices.kt
+@@ -0,0 +1,33 @@
++package com.example.mxautoswitch
++
++import android.annotation.SuppressLint
++import android.bluetooth.BluetoothManager
++import android.bluetooth.BluetoothProfile
++import android.content.Context
++import android.hardware.input.InputManager
++import android.view.InputDevice
++
++@SuppressLint("MissingPermission")
++internal object LiveDevices {
++    fun snapshot(context: Context): List<DeviceIdentity.Candidate> {
++        val manager = context.getSystemService(BluetoothManager::class.java) ?: error("BluetoothManager unavailable")
++        val adapter = manager.adapter ?: error("Bluetooth adapter unavailable")
++        check(adapter.isEnabled)
++        return adapter.bondedDevices.map { d ->
++            val gatt = try {
++                when (manager.getConnectionState(d, BluetoothProfile.GATT)) {
++                    BluetoothProfile.STATE_CONNECTED -> true
++                    BluetoothProfile.STATE_DISCONNECTED -> false
++                    else -> null
++                }
++            } catch (_: Exception) { null }
++            DeviceIdentity.Candidate(d.address, d.name.orEmpty(), gatt)
++        }
++    }
++    fun keyboardInput(context: Context): Boolean? = try {
++        val manager = context.getSystemService(InputManager::class.java) ?: error("InputManager unavailable")
++        val devices = manager.inputDeviceIds.map { manager.getInputDevice(it) ?: error("Input enumeration changed") }
++        devices.any { !it.isVirtual && it.supportsSource(InputDevice.SOURCE_KEYBOARD) &&
++            DeviceIdentity.role(it.name) == DeviceIdentity.Role.KEYBOARD }
++    } catch (_: Exception) { null }
++}
+diff --git a/app/src/main/java/com/example/mxautoswitch/MainActivity.kt b/app/src/main/java/com/example/mxautoswitch/MainActivity.kt
+index a53d67b..8cfedc9 100644
+--- a/app/src/main/java/com/example/mxautoswitch/MainActivity.kt
++++ b/app/src/main/java/com/example/mxautoswitch/MainActivity.kt
+@@ -89,7 +89,7 @@ class MainActivity : Activity() {
+             setBackgroundColor(0xFFF7F8FA.toInt())
+         }
+         val title = TextView(this).apply {
+-            text = "MX Auto Switch v13\nBluetooth Diagnostic"
++            text = "MX Auto Switch v14\nBluetooth Diagnostic"
+             textSize = 25f
+             setTextColor(0xFF111827.toInt())
+             setPadding(0, 0, 0, 16)
+@@ -109,8 +109,8 @@ class MainActivity : Activity() {
+             setPadding(0, 0, 0, 12)
+         }
+         root.addView(autoStatus)
+-        root.addView(makeButton("V13 마우스 노트북 복귀 테스트 (2→1)") { selectReturn(false) })
+-        root.addView(makeButton("V13 키보드 연동 자동 복귀 (1회)") { selectReturn(true) })
++        root.addView(makeButton("V14 마우스 노트북 복귀 테스트 (2→1)") { selectReturn(false) })
++        root.addView(makeButton("V14 키보드 연동 자동 복귀 (1회)") { selectReturn(true) })
+         root.addView(makeButton("자동 복귀 해제") { BluetoothMonitorService.stop(this); autoStatus.text = "자동 복귀 해제 요청" })
+         root.addView(makeButton("감지 시작") { startMonitoring() })
+         root.addView(makeButton("감지 중지") { BluetoothMonitorService.stop(this); status.text = "감지 서비스 중지 요청됨" })
+@@ -239,7 +239,7 @@ class MainActivity : Activity() {
+     private fun selectReturn(auto: Boolean) {
+         fun blocked(message: String, detail: String = "") {
+             status.text = message
+-            LogStore.append(this, "MX Auto Switch", "V13_RETURN_BLOCKED | $message | $detail", "")
++            LogStore.append(this, "MX Auto Switch", "V14_RETURN_BLOCKED | $message | $detail", "")
+             AlertDialog.Builder(this).setTitle("복귀 준비 확인").setMessage(message + if (detail.isBlank()) "" else "\n\n$detail")
+                 .setPositiveButton("확인", null).show()
+         }
+@@ -256,29 +256,33 @@ class MainActivity : Activity() {
+         }
+         try {
+             val adapter = getSystemService(BluetoothManager::class.java)?.adapter
+-            val devices = adapter?.bondedDevices.orEmpty()
+-            val keys = devices.filter { it.name.orEmpty().lowercase().replace(" ", "").contains("mxmechanical") }
+-            val mice = devices.filter { it.name.orEmpty().lowercase().replace(" ", "").contains("mxmaster3s") }
+             if (adapter?.isEnabled != true) { blocked("휴대폰 블루투스를 켜 주세요."); return }
+-            if (mice.isEmpty()) { blocked("MX Master 3S 페어링이 확인되지 않았습니다."); return }
+-            if (auto && (keys.size != 1 || mice.size != 1)) {
+-                blocked("자동 복귀는 키보드와 마우스의 페어링이 각각 1개여야 안전합니다.",
+-                    "MX Mechanical: ${keys.size}개 / MX Master 3S: ${mice.size}개\n" +
+-                        devices.joinToString("\n") { it.name.orEmpty() + " · " + it.address })
+-                return
++            val devices = LiveDevices.snapshot(this)
++            val keys = DeviceIdentity.targets(devices, DeviceIdentity.Role.KEYBOARD)
++            val mice = DeviceIdentity.targets(devices, DeviceIdentity.Role.MOUSE)
++            if (mice.isEmpty() || (auto && keys.isEmpty())) {
++                blocked("필요한 MX 장치 페어링이 확인되지 않았습니다."); return
+             }
+-            fun confirm(address: String) {
++            LogStore.append(this, "MX Auto Switch", "V14_CANDIDATES | " +
++                (keys + mice).joinToString(" / ") { "${it.name} ${it.address} GATT=${it.gatt}" }, "")
++            fun confirm(address: String, keyboard: String?) {
+                 AlertDialog.Builder(this).setTitle(if (auto) "키보드 연동 자동 복귀 (1회)" else "마우스 2→1 복귀 테스트")
+-                    .setMessage(if (auto) "채널 2가 휴대폰, 1이 노트북인지 확인하세요. 시작 후 두 기기가 휴대폰에 연결되면 대기 중으로 표시됩니다. 그때 키보드 1번을 누르세요. 연결 이탈은 Easy-Switch의 간접 신호이며 전원 차단/범위 이탈에도 반응할 수 있습니다. 10분 이내 한 번만 동작합니다."
+-                    else "채널 2가 휴대폰, 1이 노트북인지 확인하세요. 현재 채널 및 HID++ 경로를 검증해 한 번만 전환하고, 8초간 오류/연결 상태를 확인합니다. 노트북 포인터 동작은 직접 확인하세요.")
++                    .setMessage(if (auto) "채널 2가 휴대폰, 1이 노트북인지 확인하세요. 시작 후 두 기기가 휴대폰에 연결되면 대기 중으로 표시됩니다. 그때 키보드 1번을 누르세요. 연결 이탈은 Easy-Switch의 간접 신호이며 전원 차단/범위 이탈에도 반응할 수 있습니다. 10분 이내 한 번만 동작합니다.\n선택 키보드: $keyboard\n선택 마우스: $address"
++                    else "채널 2가 휴대폰, 1이 노트북인지 확인하세요. 현재 채널 및 HID++ 경로를 검증해 한 번만 전환하고, 8초간 오류/연결 상태를 확인합니다. 노트북 포인터 동작은 직접 확인하세요." + "\n선택 마우스: $address")
+                     .setNegativeButton("취소", null)
+                     .setPositiveButton("시작") { _, _ ->
+                         probe.cancel(); vendorProbe.cancel()
+                         try {
+                             if (auto) {
+-                                BluetoothMonitorService.armReturn(this, keys.single().address, address)
++                                BluetoothMonitorService.armReturn(this, requireNotNull(keyboard), address)
+                                 autoStatus.text = "자동 복귀 준비 요청 중…"
+                             } else {
++                                val live = LiveDevices.snapshot(this)
++                                if (live.none { it.address == address && it.gatt == true &&
++                                        DeviceIdentity.role(it.name) == DeviceIdentity.Role.MOUSE }) {
++                                    blocked("선택한 마우스의 현재 휴대폰 연결을 확인할 수 없습니다.", "마우스를 채널 2에 연결한 다음 다시 시작하세요.")
++                                    return@setPositiveButton
++                                }
+                                 BluetoothMonitorService.stop(this)
+                                 BluetoothMonitorService.start(this)
+                                 shellClient.start(address, true)
+@@ -286,10 +290,18 @@ class MainActivity : Activity() {
+                         } catch (e: Exception) { blocked("복귀 시작 실패", e.javaClass.simpleName) }
+                     }.show()
+             }
+-            if (mice.size == 1) confirm(mice.single().address)
+-            else AlertDialog.Builder(this).setTitle("휴대폰에서 사용하는 마우스 주소 선택")
+-                .setItems(mice.map { "${it.name} · ${it.address}" }.toTypedArray()) { _, i -> confirm(mice[i].address) }
+-                .setNegativeButton("취소", null).show()
++            fun choose(candidates: List<DeviceIdentity.Candidate>, title: String, next: (String) -> Unit) {
++                val preferred = DeviceIdentity.preferred(candidates)
++                if (preferred != null) next(preferred.address)
++                else AlertDialog.Builder(this).setTitle(title)
++                    .setItems(candidates.map {
++                        "${it.name} · ${if (it.gatt == true) "현재 GATT 연결" else "연결 미확인"} · ${it.address}"
++                    }.toTypedArray()) { _, i -> next(candidates[i].address) }
++                    .setNegativeButton("취소", null).show()
++            }
++            if (auto) choose(keys, "휴대폰 키보드 주소 선택") { keyboard ->
++                choose(mice, "휴대폰 마우스 주소 선택") { mouse -> confirm(mouse, keyboard) }
++            } else choose(mice, "휴대폰 마우스 주소 선택") { confirm(it, null) }
+         } catch (e: Exception) { blocked("복귀 준비 실패", e.javaClass.simpleName) }
+     }
+ 
+diff --git a/app/src/main/java/com/example/mxautoswitch/ShellHidClient.kt b/app/src/main/java/com/example/mxautoswitch/ShellHidClient.kt
+index e22bb37..e003def 100644
+--- a/app/src/main/java/com/example/mxautoswitch/ShellHidClient.kt
++++ b/app/src/main/java/com/example/mxautoswitch/ShellHidClient.kt
+@@ -16,7 +16,7 @@ internal class ShellHidClient(
+ ) {
+     private val handler = Handler(Looper.getMainLooper())
+     private val args = Shizuku.UserServiceArgs(ComponentName(context, ShellHidService::class.java))
+-        .processNameSuffix("mx_hid_v13").version(13).daemon(false).debuggable(false)
++        .processNameSuffix("mx_hid_v14").version(14).daemon(false).debuggable(false)
+     private var connection: ServiceConnection? = null
+     private var remote: IShellHidService? = null
+     private var activeAddress = ""
+@@ -42,7 +42,7 @@ internal class ShellHidClient(
+         activeAddress = address
+         val serial = ++generation
+         started = false
+-        onEvent(address, if (switch) "V13_SWITCH_CLIENT_START | ch2->ch1" else "V11_SHELL_CLIENT_START | 원격 GATT 진단 · 실제 전환 없음")
++        onEvent(address, if (switch) "V14_SWITCH_CLIENT_START | ch2->ch1" else "V11_SHELL_CLIENT_START | 원격 GATT 진단 · 실제 전환 없음")
+         onStatus("Shizuku Shell HID 연결 중…")
+         val conn = object : ServiceConnection {
+             override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+diff --git a/app/src/main/java/com/example/mxautoswitch/ShellHidService.kt b/app/src/main/java/com/example/mxautoswitch/ShellHidService.kt
+index 266e99f..7cad4e1 100644
+--- a/app/src/main/java/com/example/mxautoswitch/ShellHidService.kt
++++ b/app/src/main/java/com/example/mxautoswitch/ShellHidService.kt
+@@ -14,7 +14,7 @@ import java.util.concurrent.TimeUnit
+ import java.util.concurrent.atomic.AtomicBoolean
+ 
+ /**
+- * Shizuku v13 UserService, running as ADB shell. Unlike merely binding a
++ * Shizuku v14 UserService, running as ADB shell. Unlike merely binding a
+  * Shizuku session, the GATT client here is created from checked shell attribution.
+  * No arbitrary shell commands, root mode, app-file access or HID input logging.
+  */
+@@ -83,7 +83,7 @@ class ShellHidService @JvmOverloads constructor(private val userContext: Context
+                 event("V11_SHELL_REMOTE_COMPLETE | UNKNOWN | DEVICE_ATTRIBUTION_UNVERIFIED; 실제 채널 전환 미실행")
+                 return result()
+             }
+-            if (selected.name?.lowercase()?.replace(" ", "")?.contains("mxmaster3s") != true ||
++            if (DeviceIdentity.role(selected.name) != DeviceIdentity.Role.MOUSE ||
+                 selected.bondState != android.bluetooth.BluetoothDevice.BOND_BONDED) {
+                 event("V11_SHELL_REMOTE_COMPLETE | UNKNOWN | TARGET_NOT_CONFIRMED; 실제 채널 전환 미실행")
+                 return result()
+@@ -125,7 +125,7 @@ class ShellHidService @JvmOverloads constructor(private val userContext: Context
+                 !finished -> "UNKNOWN | timeout"
+                 !completed -> "UNKNOWN | GATT 진단 완료 미확인"
+                 else -> "DIAGNOSTIC_FINISHED | GATT 결과 참조"
+-            } + if (switch) " | PC 연결 미확인; 세부 V13 기록 참조" else " | 실제 채널 전환 미실행")
++            } + if (switch) " | PC 연결 미확인; 세부 V14 기록 참조" else " | 실제 채널 전환 미실행")
+             return result()
+         } catch (e: Exception) {
+             event("V11_SHELL_REMOTE_COMPLETE | UNKNOWN | ${e.javaClass.simpleName}; 전환 결과 미확인")
+diff --git a/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt b/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt
+index 4f7bba3..b1fc239 100644
+--- a/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt
++++ b/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt
+@@ -37,7 +37,7 @@ internal class VendorGattProbe(
+         val index = switchFeature
+         if (switchAttempted && switchAck && index != null && gatt != null && active == null) {
+             verifyingAfterSwitch = true
+-            log("V13_SWITCH_VERIFY", "link still open after observation; one read-only GetHostInfo; no reconnect or resend")
++            log("V14_SWITCH_VERIFY", "link still open after observation; one read-only GetHostInfo; no reconnect or resend")
+             request(HidppDiagnostic.GET_FEATURE, HidppDiagnostic.hostInfoQuery(index), index)
+         }
+     }
+@@ -81,7 +81,8 @@ internal class VendorGattProbe(
+     private data class Pending(val kind: String, val target: Any, val done: (Int, ByteArray) -> Unit)
+     private val timeout = Runnable {
+         log("V11_TIMEOUT", "phase=$phase elapsedMs=${SystemClock.elapsedRealtime() - attemptStarted}")
+-        if (phase == "connect") retryConnection("callback 없음")
++        if (phase == "connect" && returnToLaptop) finish("SWITCH_BLOCKED", "선택한 연결 확인 시간 초과; 재연결/전환 없음")
++        else if (phase == "connect") retryConnection("callback 없음")
+         else if (switchAttempted) finish("SWITCH_UNCONFIRMED", "전환 요청 후 시간 초과; 재시도 금지")
+         else finish(outcome, "시간 초과 phase=$phase; 미지원으로 단정할 수 없음")
+     }
+@@ -154,8 +155,9 @@ internal class VendorGattProbe(
+                             if (!g.discoverServices()) finish("UNKNOWN", "서비스 탐색 시작 실패")
+                         } catch (e: Exception) { finish("UNKNOWN", "탐색: ${e.javaClass.simpleName}") }
+                     } else if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
+-                        if (phase == "connect") retryConnection("status=$status state=$newState")
+-                        else if (switchAttempted) finish("SWITCH_GATT_ENDED_PC_UNCONFIRMED",
++                        if (phase == "connect" && returnToLaptop) finish("SWITCH_BLOCKED", "선택한 연결 실패 status=$status; 재연결/전환 없음")
++                        else if (phase == "connect") retryConnection("status=$status state=$newState")
++                        else if (switchAttempted) finish(if (switchAccepted && status == 0 && newState == BluetoothProfile.STATE_DISCONNECTED) "SWITCH_GATT_ENDED_PC_UNCONFIRMED" else "SWITCH_GATT_ERROR_PC_UNCONFIRMED",
+                             "전환 API 접수=$switchAccepted ATT=$switchAck HIDreply=$switchReply; GATT 연결 종료 status=$status elapsedMs=${SystemClock.elapsedRealtime()-switchStarted}; PC 연결 확인 필요")
+                         else finish("UNKNOWN", "연결 종료 phase=$phase status=$status state=$newState")
+                     }
+@@ -218,7 +220,7 @@ internal class VendorGattProbe(
+         try { old?.close() } catch (_: Exception) {}
+         val next = if (returnToLaptop) modes.size else connectionAttempt + 1
+         if (next >= modes.size) {
+-            finish("UNKNOWN", "3가지 GATT 연결 모드 모두 연결 미확인; 마우스 채널 및 Android 제한 확인 필요")
++            finish(if (returnToLaptop) "SWITCH_BLOCKED" else "UNKNOWN", if (returnToLaptop) "선택한 연결 실패; 재시도/전환 없음" else "3가지 GATT 연결 모드 모두 연결 미확인; 마우스 채널 및 Android 제한 확인 필요")
+         } else {
+             phase = "retry_wait"
+             val generation = serial
+@@ -458,12 +460,12 @@ internal class VendorGattProbe(
+         } else if (c === input && switchAttempted && switchFeature != null &&
+             HidppDiagnostic.switchError(bytes, switchFeature!!) != null) {
+             val error = HidppDiagnostic.switchError(bytes, switchFeature!!)
+-            log("V13_SWITCH_HIDPP_ERROR", "code=$error elapsedMs=${SystemClock.elapsedRealtime()-switchStarted}")
++            log("V14_SWITCH_HIDPP_ERROR", "code=$error elapsedMs=${SystemClock.elapsedRealtime()-switchStarted}")
+             finish("SWITCH_HIDPP_REJECTED", "HID++ 오류=$error; 재시도 금지")
+         } else if (c === input && switchAttempted && switchFeature != null &&
+             HidppDiagnostic.switchReply(bytes, switchFeature!!)) {
+             switchReply = true
+-            log("V13_SWITCH_HIDPP_REPLY", "matching function 1 response; elapsedMs=${SystemClock.elapsedRealtime()-switchStarted}; PC 미확인")
++            log("V14_SWITCH_HIDPP_REPLY", "matching function 1 response; elapsedMs=${SystemClock.elapsedRealtime()-switchStarted}; PC 미확인")
+         } else if (c === input && command != 0) {
+             val hostIndex = hostInfoIndex
+             val matches = if (hostIndex != null)
+@@ -545,20 +547,20 @@ internal class VendorGattProbe(
+         hostInfoIndex = null
+         response = null
+         writeDone = false
+-        log("V13_SWITCH_ATTEMPT", "0x1814 fn1 index=$index ch2->ch1; bytes=${bytes.take(4).joinToString(" ") { "%02x".format(HidppDiagnostic.u(it)) }}; length=${bytes.size}; single shot")
++        log("V14_SWITCH_ATTEMPT", "0x1814 fn1 index=$index ch2->ch1; bytes=${bytes.take(4).joinToString(" ") { "%02x".format(HidppDiagnostic.u(it)) }}; length=${bytes.size}; single shot")
+         operation("write", c, {
+             val g = gatt!!
+             val accepted = if (Build.VERSION.SDK_INT >= 33)
+                 g.writeCharacteristic(c, bytes, BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT) == BluetoothStatusCodes.SUCCESS
+             else { c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT; c.value = bytes; g.writeCharacteristic(c) }
+             switchAccepted = accepted
+-            log("V13_SWITCH_API", "accepted=$accepted")
++            log("V14_SWITCH_API", "accepted=$accepted")
+             accepted
+         }) { status, _ ->
+             if (status == 0) {
+                 switchAck = true
+                 phase = "switch_observation"
+-                log("V13_SWITCH_ATT_ACK", "ATT 쓰기 확인; elapsedMs=${SystemClock.elapsedRealtime()-switchStarted}; 8초 연결/오류 관찰")
++                log("V14_SWITCH_ATT_ACK", "ATT 쓰기 확인; elapsedMs=${SystemClock.elapsedRealtime()-switchStarted}; 8초 연결/오류 관찰")
+                 arm(18000)
+                 handler.postDelayed(switchObservation, 8000)
+             } else finish("SWITCH_UNCONFIRMED", "ATT status=$status; 재시도 금지; PC 연결 확인 필요")
+diff --git a/app/src/test/java/com/example/mxautoswitch/DeviceIdentityTest.kt b/app/src/test/java/com/example/mxautoswitch/DeviceIdentityTest.kt
+new file mode 100644
+index 0000000..3cdd449
+--- /dev/null
++++ b/app/src/test/java/com/example/mxautoswitch/DeviceIdentityTest.kt
+@@ -0,0 +1,61 @@
++package com.example.mxautoswitch
++
++import org.junit.Assert.*
++import org.junit.Test
++import com.example.mxautoswitch.DeviceIdentity.Role
++import com.example.mxautoswitch.DeviceIdentity.Presence
++import com.example.mxautoswitch.DeviceIdentity.Candidate
++
++class DeviceIdentityTest {
++    private val key = Candidate("K", "MX MCHNCL", false)
++    private val inactive = Candidate("M1", "MX Master 3S", false)
++    private val active = Candidate("M2", "MX Master 3S", true)
++    @Test fun aliasesAndNonTargets() {
++        assertEquals(Role.KEYBOARD, DeviceIdentity.role("MX MCHNCL"))
++        assertEquals(Role.KEYBOARD, DeviceIdentity.role("MX Mechanical"))
++        assertEquals(Role.MOUSE, DeviceIdentity.role("MX Master 3S"))
++        assertNull(DeviceIdentity.role("ERGO K860"))
++        assertNull(DeviceIdentity.role("MX Master 3S fake"))
++        assertNull(DeviceIdentity.role(null))
++    }
++    @Test fun v13DuplicateMouseSelection() {
++        val all = listOf(key, inactive, active)
++        assertEquals(listOf(key), DeviceIdentity.targets(all, Role.KEYBOARD))
++        assertEquals(active, DeviceIdentity.preferred(DeviceIdentity.targets(all, Role.MOUSE)))
++        assertNull(DeviceIdentity.preferred(listOf(inactive, active.copy(gatt = false))))
++        assertNull(DeviceIdentity.preferred(listOf(inactive.copy(gatt = true), active)))
++    }
++    @Test fun selectedAddressNeverInheritsOtherMouseInput() {
++        val both = listOf(inactive, active)
++        assertEquals(Presence.DISCONNECTED, DeviceIdentity.presence("M1", both, null, true, Role.MOUSE))
++        assertEquals(Presence.CONNECTED, DeviceIdentity.presence("M2", both, null, false, Role.MOUSE))
++        assertEquals(Presence.UNKNOWN, DeviceIdentity.presence("missing", both, true, true, Role.MOUSE))
++    }
++    @Test fun keyboardAliasFallbackOnlyUnique() {
++        assertEquals(Presence.CONNECTED, DeviceIdentity.presence("K", listOf(key), null, true, Role.KEYBOARD))
++        assertEquals(Presence.DISCONNECTED, DeviceIdentity.presence("K", listOf(key), null, false, Role.KEYBOARD))
++        assertEquals(Presence.DISCONNECTED, DeviceIdentity.presence("K", listOf(key, key.copy(address="K2")), null, true, Role.KEYBOARD))
++        assertEquals(Presence.UNKNOWN, DeviceIdentity.presence("K", listOf(key.copy(gatt=null)), null, false, Role.KEYBOARD))
++    }
++    @Test fun conflictingOrUnknownEvidenceNeverTriggers() {
++        assertEquals(Presence.UNKNOWN, DeviceIdentity.presence("M2", listOf(active), false, null, Role.MOUSE))
++        assertEquals(Presence.UNKNOWN, DeviceIdentity.presence("M1", listOf(inactive), true, null, Role.MOUSE))
++        assertEquals(Presence.UNKNOWN, DeviceIdentity.presence("K", listOf(key), null, null, Role.KEYBOARD))
++        assertEquals(Presence.UNKNOWN, DeviceIdentity.presence("K", listOf(key), false, true, Role.KEYBOARD))
++        assertEquals(Presence.UNKNOWN, DeviceIdentity.presence("M2", listOf(active.copy(gatt=null)), null, null, Role.MOUSE))
++    }
++    @Test fun exactAclAndStableDepartureOneShot() {
++        val trigger = ReturnTrigger()
++        fun step(acl: Boolean?, input: Boolean?, gatt: Boolean?) =
++            DeviceIdentity.presence("K", listOf(key.copy(gatt=gatt)), acl, input, Role.KEYBOARD)
++        fun observe(p: Presence) = trigger.observe(p == Presence.CONNECTED, true, p != Presence.UNKNOWN)
++        assertFalse(observe(step(true,true,false)))
++        assertFalse(observe(step(false,true,false))) // conflicting signal, reset
++        assertFalse(observe(step(false,false,false))) // no fresh positive
++        assertFalse(observe(step(true,true,false)))
++        assertTrue(observe(step(false,false,false)))
++        assertTrue(trigger.consume(false,true,true))
++        assertFalse(observe(step(true,true,false)))
++        assertFalse(observe(step(false,false,false)))
++    }
++}
+diff --git a/scripts/emulator-smoke.sh b/scripts/emulator-smoke.sh
+index 3b7b78b..def5e17 100755
+--- a/scripts/emulator-smoke.sh
++++ b/scripts/emulator-smoke.sh
+@@ -2,12 +2,12 @@
+ # This test is for an isolated, freshly created CI emulator only.
+ set -euo pipefail
+ PKG=com.example.mxautoswitch
+-V12="$1"
+-V13="$2"
++V13="$1"
++V14="$2"
+ SERIAL="${ANDROID_SERIAL:-emulator-5558}"
+ [[ "$SERIAL" == emulator-* ]] || { echo "Refusing non-emulator device"; exit 1; }
+ ADB=(adb -s "$SERIAL")
+-test -f "$V12" && test -f "$V13"
++test -f "$V13" && test -f "$V14"
+ 
+ timeout 180 "${ADB[@]}" wait-for-device
+ for i in $(seq 1 100); do
+@@ -16,25 +16,25 @@ for i in $(seq 1 100); do
+ done
+ test "$(timeout 8 "${ADB[@]}" shell getprop sys.boot_completed | tr -d '\r')" = 1
+ # Verify the exact named CI AVD before performing any install or data write.
+-timeout 10 "${ADB[@]}" emu avd name | tr -d '\r' | grep -Fx mx-v13
++timeout 10 "${ADB[@]}" emu avd name | tr -d '\r' | grep -Fx mx-v14
+ timeout 10 "${ADB[@]}" shell input keyevent 82
+ timeout 15 "${ADB[@]}" shell wm size 1080x2400
+ timeout 15 "${ADB[@]}" shell wm density 420
+ 
+ tmp=$(mktemp -d)
+ trap 'rm -rf "$tmp"' EXIT
+-timeout 90 "${ADB[@]}" install -g "$V12"
+-timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=12([[:space:]]|$)'
++timeout 90 "${ADB[@]}" install -g "$V13"
++timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=13([[:space:]]|$)'
+ 
+ # Seed a synthetic fixture into the fresh emulator only, then verify exact bytes
+ # before and after updating. Never modify the actual user's files or devices.
+-printf 'timestamp,device,event,address\n"2000-01-01","fixture","V12_UPGRADE_MARKER",""\n' > "$tmp/expected.csv"
++printf 'timestamp,device,event,address\n"2000-01-01","fixture","V13_UPGRADE_MARKER",""\n' > "$tmp/expected.csv"
+ cat "$tmp/expected.csv" | timeout 15 "${ADB[@]}" shell -T "run-as $PKG sh -c 'mkdir -p files && cat > files/bluetooth_events.csv'"
+ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat files/bluetooth_events.csv > "$tmp/before.csv"
+ cmp "$tmp/expected.csv" "$tmp/before.csv"
+ 
+-timeout 90 "${ADB[@]}" install -r -g "$V13"
+-timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=13([[:space:]]|$)'
++timeout 90 "${ADB[@]}" install -r -g "$V14"
++timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=14([[:space:]]|$)'
+ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat files/bluetooth_events.csv > "$tmp/after.csv"
+ cmp "$tmp/expected.csv" "$tmp/after.csv"
+ 
+@@ -43,34 +43,36 @@ sleep 3
+ timeout 15 "${ADB[@]}" shell pidof "$PKG" | grep -E '[0-9]+'
+ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat files/bluetooth_events.csv > "$tmp/launched.csv"
+ cmp "$tmp/expected.csv" "$tmp/launched.csv"
++echo "PASS: exact V13 install, signed V14 upgrade, byte-for-byte CSV retention and launch"
+ 
+ dump_ui() {
+   local out="$1"
+   for attempt in 1 2 3; do
+-    if timeout 15 "${ADB[@]}" shell uiautomator dump /sdcard/mx-smoke.xml >/dev/null 2>&1 &&
+-      timeout 10 "${ADB[@]}" exec-out cat /sdcard/mx-smoke.xml > "$out" &&
+-      python3 -c 'import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])' "$out"; then
++    timeout 10 "${ADB[@]}" shell rm -f /data/local/tmp/mx-smoke.xml || true
++    if timeout 30 "${ADB[@]}" shell uiautomator dump /data/local/tmp/mx-smoke.xml &&
++      timeout 15 "${ADB[@]}" pull /data/local/tmp/mx-smoke.xml "$out" &&
++      python3 -c 'import sys, xml.etree.ElementTree as ET; assert ET.parse(sys.argv[1]).getroot().tag == "hierarchy"' "$out"; then
+       return 0
+     fi
+     sleep 2
+   done
+-  echo "Unable to obtain valid UI hierarchy"; return 1
++  echo "Unable to obtain valid UI hierarchy"; head -c 300 "$out" || true; return 1
+ }
+ dump_ui "$tmp/main.xml"
+ python3 - "$tmp/main.xml" "$tmp/click.txt" <<'PY'
+ import re, sys, xml.etree.ElementTree as ET
+ nodes = list(ET.parse(sys.argv[1]).getroot().iter('node'))
+ texts = [n.get('text', '') for n in nodes]
+-assert any('MX Auto Switch v13' in t for t in texts), texts
++assert any('MX Auto Switch v14' in t for t in texts), texts
+ assert any('마우스 노트북 복귀 테스트' in t for t in texts), texts
+ assert any('키보드 연동 자동 복귀' in t for t in texts), texts
+-button = next((n for n in nodes if 'v13 키보드 연동 자동 복귀' in n.get('text', '').casefold()), None)
++button = next((n for n in nodes if 'v14 키보드 연동 자동 복귀' in n.get('text', '').casefold()), None)
+ assert button is not None, texts
+ bounds = [int(x) for x in re.findall(r'\d+', button.get('bounds', ''))]
+ assert len(bounds) == 4 and bounds[2] > bounds[0] and bounds[3] > bounds[1], bounds
+ with open(sys.argv[2], 'w') as f:
+     f.write(f'{(bounds[0] + bounds[2])//2} {(bounds[1] + bounds[3])//2}\n')
+-print('PASS: V13 main activity, both return controls visible')
++print('PASS: V14 main activity, both return controls visible')
+ PY
+ read -r x y < "$tmp/click.txt"
+ timeout 10 "${ADB[@]}" shell input tap "$x" "$y"
+@@ -86,4 +88,4 @@ assert any('복귀 준비 확인' in t for t in texts), texts
+ assert any('Shizuku 실행/권한 확인 필요' in t or '블루투스 권한' in t for t in texts), texts
+ print('PASS: Shizuku button displays unavailable/permission-required status without a crash or real HID hardware')
+ PY
+-echo 'PASS: exact V12 install, signed V13 upgrade, byte-for-byte CSV retention, version, launch and UI smoke'
++echo 'PASS: exact V13 install, signed V14 upgrade, byte-for-byte CSV retention, version, launch and UI smoke'
