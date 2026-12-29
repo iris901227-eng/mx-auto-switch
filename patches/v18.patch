@@ -1,0 +1,354 @@
+diff --git a/README.md b/README.md
+index 1c61384..d7b9a5d 100644
+--- a/README.md
++++ b/README.md
+@@ -142,3 +142,8 @@
+ - Local registration is permitted only for an already enabled, matching CCCD; disabled/inaccessible CCCD is reported, never written. Notification payloads are not logged. Shape, all-zero status, and changes are evidence only, not proof of HID++ transport.
+ - No vendor or CCCD writes, hidden API access, Shizuku startup, pairing changes, or channel switching in ordinary vendor mode. Existing explicitly selected V14 verified shell path remains unchanged.
+ - Package, signature, v15 preferences and CSV preserved; physical device test required.
++
++## V18: distinguish local registration from remote CCCD (manual diagnostic)
++- V17 supplied CSV: 10/10 direct reads, no value changes, CCCD read successful but disabled, no notifications. Historic V4–V8 already recorded vendor subscription success without alerts. A disabled CCCD is not itself an Android permission error.
++- Manual raw diagnostic reads the unique known vendor CCCD before and after the observation, distinguishes invalid/disabled/read failure, and tests the public local registration API even when the descriptor is confirmed disabled. No remote descriptor or vendor payload writes; no raw notifications stored. Local success alone cannot prove remote subscription or HID++ routing.
++- Automatic mode and V14 verified shell return behavior remain unchanged. Actual ordinary-app HID++ switching is not implemented or proven.
+diff --git a/app/build.gradle b/app/build.gradle
+index ea0730b..518c0ef 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -21,8 +21,8 @@ android {
+         applicationId 'com.example.mxautoswitch'
+         minSdk 26
+         targetSdk 35
+-        versionCode 17
+-        versionName '17.0.0'
++        versionCode 18
++        versionName '18.0.0'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/example/mxautoswitch/CccdEvidence.kt b/app/src/main/java/com/example/mxautoswitch/CccdEvidence.kt
+new file mode 100644
+index 0000000..875043a
+--- /dev/null
++++ b/app/src/main/java/com/example/mxautoswitch/CccdEvidence.kt
+@@ -0,0 +1,30 @@
++package com.example.mxautoswitch
++
++/** Classification only. Nothing in this class authorizes a characteristic/descriptor write. */
++internal object CccdEvidence {
++    enum class State { NOT_CHECKED, MISSING_OR_AMBIGUOUS, UNSUPPORTED, CALL_EXCEPTION, NOT_STARTED, READ_FAILED, INVALID, DISABLED, ENABLED }
++
++    fun classify(status: Int, value: ByteArray, notify: Boolean, indicate: Boolean): State = when {
++        !notify && !indicate -> State.UNSUPPORTED
++        status == -2 -> State.CALL_EXCEPTION
++        status == -1 -> State.NOT_STARTED
++        status != 0 -> State.READ_FAILED
++        value.size != 2 -> State.INVALID
++        value[0].toInt() == 0 && value[1].toInt() == 0 -> State.DISABLED
++        ExistingSubscription.matches(value, notify, indicate) -> State.ENABLED
++        else -> State.INVALID
++    }
++
++    fun canRegisterLocally(state: State, manual: Boolean): Boolean =
++        state == State.ENABLED || (manual && state == State.DISABLED)
++
++    fun verdict(before: State, after: State, local: Boolean, alerts: Int, candidates: Int): String = when {
++        alerts > 0 -> "NOTIFICATIONS_OBSERVED; count=$alerts shapeCandidates=$candidates; HIDPP_ROUTE_UNVERIFIED"
++        before == State.NOT_CHECKED || after == State.NOT_CHECKED -> "INCOMPLETE; HIDPP_ROUTE_UNVERIFIED"
++        before != after -> "CCCD_CHANGED_EXTERNALLY_OR_UNKNOWN; HIDPP_ROUTE_UNVERIFIED"
++        before == State.DISABLED && local -> "LOCAL_ACCEPTED_REMOTE_DISABLED; HIDPP_ROUTE_UNVERIFIED"
++        before == State.ENABLED && local -> "ENABLED_NO_NOTIFICATIONS_OBSERVED; HIDPP_ROUTE_UNVERIFIED"
++        before == State.DISABLED || before == State.ENABLED -> "LOCAL_NOT_ACCEPTED; HIDPP_ROUTE_UNVERIFIED"
++        else -> "CCCD_UNAVAILABLE_OR_INVALID; HIDPP_ROUTE_UNVERIFIED"
++    }
++}
+diff --git a/app/src/main/java/com/example/mxautoswitch/MainActivity.kt b/app/src/main/java/com/example/mxautoswitch/MainActivity.kt
+index 47eecd3..c3df037 100644
+--- a/app/src/main/java/com/example/mxautoswitch/MainActivity.kt
++++ b/app/src/main/java/com/example/mxautoswitch/MainActivity.kt
+@@ -88,7 +88,7 @@ class MainActivity : Activity() {
+             setBackgroundColor(0xFFF7F8FA.toInt())
+         }
+         val title = TextView(this).apply {
+-            text = "MX Auto Switch v17"
++            text = "MX Auto Switch v18"
+             textSize = 25f
+             setTextColor(0xFF111827.toInt())
+             setPadding(0, 0, 0, 16)
+@@ -277,8 +277,8 @@ class MainActivity : Activity() {
+                 (keys + mice).joinToString(" / ") { "${it.name} ${it.address} GATT=${it.gatt}" }, "")
+             fun confirm(address: String, keyboard: String?) {
+                 AlertDialog.Builder(this).setTitle(if (!useShell) "전용 GATT 읽기 전용 진단" else if (auto) "키보드 연동 상시 자동 복귀" else "마우스 2→1 복귀 테스트")
+-                    .setMessage((if (useShell) "Shizuku 모드 (개발자 옵션 필요할 수 있음)\n\n" else "일반 Bluetooth 권한 모드 (전용 GATT 읽기/기존 알림만 확인, 전환 없음, Shizuku 사용 안 함)\n\n") + if (auto) "채널 2가 휴대폰, 1이 노트북인지 확인하세요. 시작 후 두 기기가 휴대폰에 연결되면 대기 중으로 표시됩니다. 그때 키보드 1번을 누르세요. 연결 이탈은 Easy-Switch의 간접 신호이며 전원 차단/범위 이탈에도 반응할 수 있습니다. 매번 두 장치가 다시 연결되면 재준비합니다. 앱을 닫아도 알림 서비스가 유지되며, 자동 복귀 해제로 중지할 수 있습니다.\n선택 키보드: $keyboard\n선택 마우스: $address"
+-                    else (if (useShell) "채널 2가 휴대폰, 1이 노트북인지 확인하세요. 현재 채널 및 HID++ 경로를 검증해 한 번만 전환하고, 8초간 오류/연결 상태를 확인합니다. 노트북 포인터 동작은 직접 확인하세요." else ("휴대폰 채널 2에서 전용 GATT 읽기와 기존 알림만 검사합니다. 마우스를 휴대폰에 연결한 상태로 유지하세요. 채널 전환은 하지 않습니다." + if (capture) "\n최대 45초. 안내 시 마우스를 움직이고 스크롤하세요. 원시 HEX 진단: 전용 직접 읽기만 전후 최대 64바이트씩 CSV에 저장합니다. 기기 식별정보가 포함될 수 있으므로 공개 공유하지 마세요. 알림 원시값은 저장하지 않습니다." else "")) + "\n선택 마우스: $address")
++                    .setMessage((if (useShell) "Shizuku 모드 (개발자 옵션 필요할 수 있음)\n\n" else "일반 Bluetooth 권한 모드 (전용 GATT 읽기/로컬 알림 등록 확인, 원격 쓰기 및 전환 없음, Shizuku 사용 안 함)\n\n") + if (auto) "채널 2가 휴대폰, 1이 노트북인지 확인하세요. 시작 후 두 기기가 휴대폰에 연결되면 대기 중으로 표시됩니다. 그때 키보드 1번을 누르세요. 연결 이탈은 Easy-Switch의 간접 신호이며 전원 차단/범위 이탈에도 반응할 수 있습니다. 매번 두 장치가 다시 연결되면 재준비합니다. 앱을 닫아도 알림 서비스가 유지되며, 자동 복귀 해제로 중지할 수 있습니다.\n선택 키보드: $keyboard\n선택 마우스: $address"
++                    else (if (useShell) "채널 2가 휴대폰, 1이 노트북인지 확인하세요. 현재 채널 및 HID++ 경로를 검증해 한 번만 전환하고, 8초간 오류/연결 상태를 확인합니다. 노트북 포인터 동작은 직접 확인하세요." else ("휴대폰 채널 2에서 전용 GATT 읽기와 알림 등록 상태를 검사합니다. 마우스를 휴대폰에 연결한 상태로 유지하세요. 채널 전환은 하지 않습니다." + if (capture) "\n최대 45초. CCCD 전후 상태와 로컬 알림 등록 결과를 분리해 확인합니다. 원격 CCCD와 특성 쓰기는 하지 않습니다. 안내 시 마우스를 움직이고 스크롤하세요. 원시 HEX 진단: 전용 직접 읽기만 전후 최대 64바이트씩 CSV에 저장합니다. 기기 식별정보가 포함될 수 있으므로 공개 공유하지 마세요. 알림 원시값은 저장하지 않습니다." else "")) + "\n선택 마우스: $address")
+                     .setNegativeButton("취소", null)
+                     .setPositiveButton(if (capture) "동의 후 시작" else "시작") { _, _ ->
+                         probe.cancel(); vendorProbe.cancel()
+diff --git a/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt b/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt
+index c3d832b..f64e4b7 100644
+--- a/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt
++++ b/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt
+@@ -30,6 +30,9 @@ internal class VendorGattProbe(
+     private var vendorOnly = false
+     private var passiveReads = 0
+     private var manualRaw = false
++    private var cccdBefore = CccdEvidence.State.NOT_CHECKED
++    private var cccdAfter = CccdEvidence.State.NOT_CHECKED
++    private var localRegistration = "NOT_ATTEMPTED"
+     private val passiveDeadline = Runnable { finish("VENDOR_UNVERIFIED", "시간 제한 · 전환 명령 미실행") }
+     private var switchAttempted = false
+     private var switchAccepted = false
+@@ -101,6 +104,9 @@ internal class VendorGattProbe(
+         this.returnToLaptop = returnToLaptop && hidOnly && !this.vendorOnly
+         passiveReads = 0
+         manualRaw = vendorOnly && captureVendorRead
++        cccdBefore = CccdEvidence.State.NOT_CHECKED
++        cccdAfter = CccdEvidence.State.NOT_CHECKED
++        localRegistration = "NOT_ATTEMPTED"
+         switchAttempted = false
+         switchAccepted = false
+         switchFeature = null
+@@ -123,7 +129,7 @@ internal class VendorGattProbe(
+         log("V11_START", if (this.vendorOnly) "vendorOnly=true rawHex=$manualRaw; 단일 연결·읽기 전용" else "hidOnly=$hidOnly rawHex=$captureVendorRead; 최대 3가지 GATT 연결 모드; 확인된 HID++ 경로에서만 조회")
+         snapshot()
+         if (this.vendorOnly) {
+-            log("V17_VENDOR_START", "일반 앱 UID · 읽기/기존 알림만 · 쓰기 및 HID 접근 없음")
++            log("V18_VENDOR_START", "일반 앱 UID · 읽기/로컬 알림 등록 진단 · 원격 쓰기 및 HID 접근 없음")
+             handler.postDelayed(passiveDeadline, if (manualRaw) 45000L else 15000L)
+         }
+         connectAttempt(0)
+@@ -315,27 +321,28 @@ internal class VendorGattProbe(
+         }
+         vendor = g.getService(VENDOR_SERVICE)?.getCharacteristic(VENDOR_CHAR)
+         val endpoints = candidates + listOfNotNull(vendor)
+-        log("V17_VENDOR_ENDPOINTS", "knownReadEndpoints=${endpoints.size}; writable attribute does not prove protocol")
++        log("V18_VENDOR_ENDPOINTS", "knownReadEndpoints=${endpoints.size}; writable attribute does not prove protocol")
+         for (c in endpoints) queue.add { readVendor(c) }
+         vendor?.let { c ->
+             queue.add {
+-                subscribe(c, true) { ok ->
++                if (manualRaw) inspectCccd(c, before = true) { next() }
++                else subscribe(c, true) { ok ->
+                     vendorSubscribed = ok
+-                    log("V17_VENDOR_SUBSCRIPTION", "localRegistration=$ok; remote CCCD write=false; disabled or inaccessible CCCD means observation unavailable")
++                    log("V18_VENDOR_SUBSCRIPTION", "automatic=true existingEnabledAndLocalRegistration=$ok; remoteWrite=false")
+                     next()
+                 }
+             }
+             queue.add {
+                 if (!vendorSubscribed && !manualRaw) next() else {
+                     observing = vendorSubscribed
+-                    stage = "V17_PASSIVE"
++                    stage = "V18_PASSIVE"
+                     phase = "vendor_observe"
+-                    if (manualRaw) log("V17_VENDOR_OBSERVING", "15초간 휴대폰에서 마우스를 움직이고 스크롤하세요; existingSubscription=$vendorSubscribed")
++                    if (manualRaw) log("V18_VENDOR_OBSERVING", "15초간 휴대폰에서 마우스를 움직이고 스크롤하세요; cccdBefore=$cccdBefore localRegistration=$localRegistration")
+                     val generation = serial
+                     handler.postDelayed({
+                         if (serial == generation && device != null) {
+                             observing = false
+-                            log("V17_VENDOR_OBSERVED", "alerts=$vendorEvents candidates=$vendorCandidates; no payload stored; localRegistration=$vendorSubscribed")
++                            log("V18_VENDOR_OBSERVED", "alerts=$vendorEvents candidates=$vendorCandidates; no payload stored; localRegistration=$vendorSubscribed")
+                             next()
+                         }
+                     }, if (manualRaw) 15000L else 3000L)
+@@ -343,7 +350,8 @@ internal class VendorGattProbe(
+             }
+         }
+         if (manualRaw) {
+-            queue.add { reread = true; log("V17_VENDOR_REREAD", "동일 연결에서 전용 직접 읽기값 재확인"); next() }
++            vendor?.let { c -> queue.add { inspectCccd(c, before = false) { next() } } }
++            queue.add { reread = true; log("V18_VENDOR_REREAD", "동일 연결에서 전용 직접 읽기값 재확인"); next() }
+             for (c in endpoints) queue.add { readVendor(c) }
+         }
+         queue.add {
+@@ -352,6 +360,45 @@ internal class VendorGattProbe(
+         next()
+     }
+ 
++    // Manual diagnostic only: local registration is separate from the peripheral CCCD.
++    // Read the exact known vendor descriptor before and after the observation window.
++    // No characteristic or descriptor write, even if the CCCD is disabled.
++    private fun inspectCccd(c: BluetoothGattCharacteristic, before: Boolean, done: () -> Unit) {
++        val g = gatt ?: return done()
++        val notify = c.properties and BluetoothGattCharacteristic.PROPERTY_NOTIFY != 0
++        val indicate = c.properties and BluetoothGattCharacteristic.PROPERTY_INDICATE != 0
++        val descriptors = c.descriptors.filter { it.uuid == CCCD }
++        val d = descriptors.singleOrNull()
++        if (d == null || (!notify && !indicate)) {
++            val state = if (d == null) CccdEvidence.State.MISSING_OR_AMBIGUOUS else CccdEvidence.State.UNSUPPORTED
++            if (before) cccdBefore = state else cccdAfter = state
++            log("V18_CCCD_STATE", "before=$before state=$state count=${descriptors.size} notify=$notify indicate=$indicate")
++            return done()
++        }
++        operation("descriptor", d, { g.readDescriptor(d) }) { status, value ->
++            val state = CccdEvidence.classify(status, value, notify, indicate)
++            if (before) cccdBefore = state else cccdAfter = state
++            // CCCD has exactly two standard configuration bytes, not input payload.
++            val hex = if (status == 0 && value.size == 2) VendorFrame.hex(value) else "unavailable"
++            log("V18_CCCD_STATE", "before=$before status=$status state=$state hex=$hex notify=$notify indicate=$indicate remoteWrite=false")
++            if (before && CccdEvidence.canRegisterLocally(state, manualRaw)) {
++                localRegistration = try {
++                    if (g.setCharacteristicNotification(c, true)) "ACCEPTED" else "REJECTED"
++                } catch (_: SecurityException) { "PERMISSION_DENIED" }
++                catch (_: Exception) { "API_ERROR" }
++                vendorSubscribed = localRegistration == "ACCEPTED"
++            }
++            log("V18_LOCAL_REGISTRATION", "before=$before result=$localRegistration remoteWrite=false")
++            if (!before) {
++                val released = if (vendorSubscribed) try { g.setCharacteristicNotification(c, false) } catch (_: Exception) { false } else true
++                log("V18_CCCD_COMPARISON", "before=$cccdBefore after=$cccdAfter localReleased=$released; " +
++                    CccdEvidence.verdict(cccdBefore, cccdAfter, localRegistration == "ACCEPTED", vendorEvents, vendorCandidates))
++                if (released) vendorSubscribed = false
++            }
++            done()
++        }
++    }
++
+     private fun observeStage(index: Int) {
+         val stages = listOf(
+             Triple("IDLE", "5초간 마우스를 움직이지 마세요", 5000L),
+@@ -708,7 +755,10 @@ internal class VendorGattProbe(
+     }
+ 
+     private fun finish(result: String, detail: String) {
+-        if (vendorOnly) log("V17_VENDOR_FINAL", "reads=$passiveReads alerts=$vendorEvents candidates=$vendorCandidates; rawHex=$manualRaw subscribed=$vendorSubscribed; write=false; route=UNVERIFIED")
++        if (vendorOnly) {
++            log("V18_VENDOR_FINAL", "reads=$passiveReads alerts=$vendorEvents candidates=$vendorCandidates; rawHex=$manualRaw before=$cccdBefore after=$cccdAfter localRegistration=$localRegistration write=false; route=UNVERIFIED")
++            if (manualRaw) log("V18_CCCD_VERDICT", CccdEvidence.verdict(cccdBefore, cccdAfter, localRegistration == "ACCEPTED", vendorEvents, vendorCandidates))
++        }
+         if (!hidOnly || vendorOnly) log("V11_RAW_CAPTURE_SUMMARY", rawAudit.summary())
+         log("V11_ROUTE_EVIDENCE_FINAL", routeEvidence.verdict().name)
+         log("CHANGE_HOST_RESULT", "$result | $detail")
+diff --git a/app/src/test/java/com/example/mxautoswitch/CccdEvidenceTest.kt b/app/src/test/java/com/example/mxautoswitch/CccdEvidenceTest.kt
+new file mode 100644
+index 0000000..3f5c1a7
+--- /dev/null
++++ b/app/src/test/java/com/example/mxautoswitch/CccdEvidenceTest.kt
+@@ -0,0 +1,36 @@
++package com.example.mxautoswitch
++
++import org.junit.Assert.*
++import org.junit.Test
++import com.example.mxautoswitch.CccdEvidence.State
++
++class CccdEvidenceTest {
++    @Test fun distinguishesDisabledAndEnabled() {
++        assertEquals(State.DISABLED, CccdEvidence.classify(0, byteArrayOf(0,0), true, false))
++        assertEquals(State.ENABLED, CccdEvidence.classify(0, byteArrayOf(1,0), true, false))
++        assertEquals(State.INVALID, CccdEvidence.classify(0, byteArrayOf(2,0), true, false))
++        assertEquals(State.INVALID, CccdEvidence.classify(0, byteArrayOf(1), true, false))
++        assertEquals(State.INVALID, CccdEvidence.classify(0, byteArrayOf(1,1), true, false))
++    }
++    @Test fun doesNotConfuseDeniedAndDisabled() {
++        assertEquals(State.CALL_EXCEPTION, CccdEvidence.classify(-2, byteArrayOf(0,0), true, false))
++        assertEquals(State.NOT_STARTED, CccdEvidence.classify(-1, byteArrayOf(), true, false))
++        assertEquals(State.READ_FAILED, CccdEvidence.classify(5, byteArrayOf(), true, false))
++        assertEquals(State.UNSUPPORTED, CccdEvidence.classify(0, byteArrayOf(0,0), false, false))
++    }
++    @Test fun localOnlyRegistrationIsManualForDisabledCccd() {
++        assertTrue(CccdEvidence.canRegisterLocally(State.DISABLED, true))
++        assertFalse(CccdEvidence.canRegisterLocally(State.DISABLED, false))
++        assertTrue(CccdEvidence.canRegisterLocally(State.ENABLED, false))
++        for (state in State.values().filter { it != State.DISABLED && it != State.ENABLED }) {
++            assertFalse(CccdEvidence.canRegisterLocally(state, true))
++        }
++    }
++    @Test fun absenceOfNotificationsDoesNotProveRouteOrUnsupported() {
++        assertTrue(CccdEvidence.verdict(State.DISABLED, State.DISABLED, true, 0, 0).startsWith("LOCAL_ACCEPTED_REMOTE_DISABLED"))
++        assertTrue(CccdEvidence.verdict(State.ENABLED, State.ENABLED, true, 0, 0).startsWith("ENABLED_NO_NOTIFICATIONS_OBSERVED"))
++        assertTrue(CccdEvidence.verdict(State.DISABLED, State.ENABLED, true, 0, 0).startsWith("CCCD_CHANGED"))
++        assertTrue(CccdEvidence.verdict(State.DISABLED, State.NOT_CHECKED, true, 0, 0).startsWith("INCOMPLETE"))
++        assertTrue(CccdEvidence.verdict(State.ENABLED, State.ENABLED, true, 1, 1).endsWith("HIDPP_ROUTE_UNVERIFIED"))
++    }
++}
+diff --git a/scripts/emulator-smoke.sh b/scripts/emulator-smoke.sh
+index 1cff3f0..e8e71a4 100755
+--- a/scripts/emulator-smoke.sh
++++ b/scripts/emulator-smoke.sh
+@@ -2,12 +2,12 @@
+ # This test is for an isolated, freshly created CI emulator only.
+ set -euo pipefail
+ PKG=com.example.mxautoswitch
+-V16="$1"
+-V17="$2"
++V17="$1"
++V18="$2"
+ SERIAL="${ANDROID_SERIAL:-emulator-5558}"
+ [[ "$SERIAL" == emulator-* ]] || { echo "Refusing non-emulator device"; exit 1; }
+ ADB=(adb -s "$SERIAL")
+-test -f "$V16" && test -f "$V17"
++test -f "$V17" && test -f "$V18"
+ 
+ timeout 180 "${ADB[@]}" wait-for-device
+ for i in $(seq 1 100); do
+@@ -16,19 +16,19 @@ for i in $(seq 1 100); do
+ done
+ test "$(timeout 8 "${ADB[@]}" shell getprop sys.boot_completed | tr -d '\r')" = 1
+ # Verify the exact named CI AVD before performing any install or data write.
+-timeout 10 "${ADB[@]}" emu avd name | tr -d '\r' | grep -Fx mx-v17
++timeout 10 "${ADB[@]}" emu avd name | tr -d '\r' | grep -Fx mx-v18
+ timeout 10 "${ADB[@]}" shell input keyevent 82
+ timeout 15 "${ADB[@]}" shell wm size 1080x2400
+ timeout 15 "${ADB[@]}" shell wm density 420
+ 
+ tmp=$(mktemp -d)
+ trap 'rm -rf "$tmp"' EXIT
+-timeout 90 "${ADB[@]}" install -g "$V16"
+-timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=16([[:space:]]|$)'
++timeout 90 "${ADB[@]}" install -g "$V17"
++timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=17([[:space:]]|$)'
+ 
+ # Seed a synthetic fixture into the fresh emulator only, then verify exact bytes
+ # before and after updating. Never modify the actual user's files or devices.
+-printf 'timestamp,device,event,address\n"2000-01-01","fixture","V16_UPGRADE_MARKER",""\n' > "$tmp/expected.csv"
++printf 'timestamp,device,event,address\n"2000-01-01","fixture","V17_UPGRADE_MARKER",""\n' > "$tmp/expected.csv"
+ cat "$tmp/expected.csv" | timeout 15 "${ADB[@]}" shell -T "run-as $PKG sh -c 'mkdir -p files && cat > files/bluetooth_events.csv'"
+ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat files/bluetooth_events.csv > "$tmp/before.csv"
+ cmp "$tmp/expected.csv" "$tmp/before.csv"
+@@ -38,8 +38,8 @@ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat shared_prefs/v15_auto_return.x
+ cmp "$tmp/settings.xml" "$tmp/settings-before.xml"
+ 
+ 
+-timeout 90 "${ADB[@]}" install -r -g "$V17"
+-timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=17([[:space:]]|$)'
++timeout 90 "${ADB[@]}" install -r -g "$V18"
++timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=18([[:space:]]|$)'
+ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat files/bluetooth_events.csv > "$tmp/after.csv"
+ cmp "$tmp/expected.csv" "$tmp/after.csv"
+ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat shared_prefs/v15_auto_return.xml > "$tmp/settings-after.xml"
+@@ -50,7 +50,7 @@ sleep 3
+ timeout 15 "${ADB[@]}" shell pidof "$PKG" | grep -E '[0-9]+'
+ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat files/bluetooth_events.csv > "$tmp/launched.csv"
+ cmp "$tmp/expected.csv" "$tmp/launched.csv"
+-echo "PASS: exact V16 install, signed V17 upgrade, byte-for-byte CSV retention and launch"
++echo "PASS: exact V17 install, signed V18 upgrade, byte-for-byte CSV retention and launch"
+ 
+ dump_ui() {
+   local out="$1"
+@@ -70,7 +70,7 @@ python3 - "$tmp/main.xml" "$tmp/click.txt" <<'PY'
+ import re, sys, xml.etree.ElementTree as ET
+ nodes = list(ET.parse(sys.argv[1]).getroot().iter('node'))
+ texts = [n.get('text', '') for n in nodes]
+-assert any('MX Auto Switch v17' in t for t in texts), texts
++assert any('MX Auto Switch v18' in t for t in texts), texts
+ assert any('마우스 노트북 복귀 테스트' in t for t in texts), texts
+ assert any('전용 GATT 원시 HEX 진단' in t for t in texts), texts
+ assert any('키보드 이탈 진단 · 일반 bluetooth 권한' in t.casefold() for t in texts), texts
+@@ -80,7 +80,7 @@ bounds = [int(x) for x in re.findall(r'\d+', button.get('bounds', ''))]
+ assert len(bounds) == 4 and bounds[2] > bounds[0] and bounds[3] > bounds[1], bounds
+ with open(sys.argv[2], 'w') as f:
+     f.write(f'{(bounds[0] + bounds[2])//2} {(bounds[1] + bounds[3])//2}\n')
+-print('PASS: V17 main activity, both return controls visible')
++print('PASS: V18 main activity, both return controls visible')
+ PY
+ read -r x y < "$tmp/click.txt"
+ timeout 10 "${ADB[@]}" shell input tap "$x" "$y"
+@@ -96,4 +96,4 @@ assert any('복귀 준비 확인' in t for t in texts), texts
+ assert any('페어링이 확인되지 않았습니다' in t or '블루투스를 켜 주세요' in t or '블루투스 권한' in t for t in texts), texts
+ print('PASS: ordinary Bluetooth button displays missing device/permission status without Shizuku without a crash or real HID hardware')
+ PY
+-echo 'PASS: exact V16 install, signed V17 upgrade, byte-for-byte CSV retention, version, launch and UI smoke'
++echo 'PASS: exact V17 install, signed V18 upgrade, byte-for-byte CSV retention, version, launch and UI smoke'
