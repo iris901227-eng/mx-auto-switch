@@ -1,0 +1,110 @@
+name: Verify exact delivered V15 APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [v15-development]
+    paths: ['.github/workflows/test-v15-exact.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  emulator-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Extract smoke script
+        run: |
+          set -euo pipefail
+          echo 'c2db63b23eeb832820ec142dcba0a8d44acc1ee2ff140758652cc96eae22f6f9  MX-Auto-Switch-Android-Diagnostic-v9.zip' | sha256sum --check
+          unzip -q MX-Auto-Switch-Android-Diagnostic-v9.zip -d source
+          git apply --check --directory=source patches/v10.patch
+          git apply --directory=source patches/v10.patch
+          git apply --check --directory=source patches/v11.patch
+          git apply --directory=source patches/v11.patch
+          git apply --check --directory=source patches/v12.patch
+          git apply --directory=source patches/v12.patch
+          git apply --check --directory=source patches/v13.patch
+          git apply --directory=source patches/v13.patch
+          git apply --check --directory=source patches/v14.patch
+          git apply --directory=source patches/v14.patch
+          git apply --check --directory=source patches/v15.patch
+          git apply --directory=source patches/v15.patch
+          grep -F 'versionCode 15' source/app/build.gradle
+      - name: Normalize UI test text only (Android button all-caps)
+        run: |
+          python3 - <<'PYTEST'
+          from pathlib import Path
+          p = Path('source/scripts/emulator-smoke.sh')
+          s = p.read_text()
+          s = s.replace("'상시 자동 복귀 · 일반 Bluetooth 권한' in t", "'상시 자동 복귀 · 일반 bluetooth 권한' in t.casefold()")
+          s = s.replace("'상시 자동 복귀 · 일반 Bluetooth 권한' in n.get('text', '')", "'상시 자동 복귀 · 일반 bluetooth 권한' in n.get('text', '').casefold()")
+          p.write_text(s)
+          PYTEST
+          bash -n source/scripts/emulator-smoke.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: mx-auto-switch-v15-signed-apk
+          run-id: '52420476213'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: v15
+      - name: Verify exact delivered V15 APK
+        run: echo '904f35cd65cfb4f3cd5c9a47ab2705e13fbc09b897750533a8260d776417bb06  v15/MX-Auto-Switch-v15-signed.apk' | sha256sum --check
+      - uses: actions/download-artifact@v4
+        with:
+          name: mx-auto-switch-v14-signed-apk
+          run-id: '52418183812'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: v14
+      - name: Verify exact delivered V14 APK
+        run: echo 'aa17f108917d3b6f242c04a7e861b8cf6217e6ac4da1091a534b41f4b61b8e8a  v14/MX-Auto-Switch-v14-signed.apk' | sha256sum --check
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare and boot API 35 emulator; verify signed V14 to V15 upgrade
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -e /dev/kvm ]; then
+            echo 'Emulator test NOT EXECUTED: /dev/kvm missing' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export PATH="$sdk/cmdline-tools/latest/bin:$sdk/platform-tools:$sdk/emulator:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/mx-v15-avds"
+          export ANDROID_SERIAL=emulator-5558
+          mkdir -p "$ANDROID_AVD_HOME"
+          test -x "$sdk/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdk/cmdline-tools/latest/bin/avdmanager"
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" --install --sdk_root="$sdk" "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+          # AVD creation, verification and boot share the same environment; do not
+          # rely on HOME or a separate step's inferred Android SDK installation.
+          printf 'no\n' | "$sdk/cmdline-tools/latest/bin/avdmanager" create avd --force -n mx-v15 -k "system-images;android-35;google_apis;x86_64" -p "$ANDROID_AVD_HOME/mx-v15.avd"
+          test -s "$ANDROID_AVD_HOME/mx-v15.ini"
+          test -s "$ANDROID_AVD_HOME/mx-v15.avd/config.ini"
+          "$sdk/emulator/emulator" -list-avds | grep -Fx mx-v15
+          "$sdk/platform-tools/adb" start-server
+          "$sdk/emulator/emulator" -avd mx-v15 -port 5558 -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -wipe-data > "$RUNNER_TEMP/mx-v15-emulator.log" 2>&1 &
+          emulator_pid=$!
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if [ "$rc" -ne 0 ]; then
+              echo 'Emulator smoke test NOT PASSED; see logs.' >> "$GITHUB_STEP_SUMMARY"
+              if [ -f "$RUNNER_TEMP/mx-v15-emulator.log" ]; then tail -80 "$RUNNER_TEMP/mx-v15-emulator.log" || true; fi
+              timeout 10 "$sdk/platform-tools/adb" devices -l || true
+            fi
+            timeout 10 "$sdk/platform-tools/adb" -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true
+            kill "$emulator_pid" 2>/dev/null || true
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          sleep 3
+          kill -0 "$emulator_pid"
+          timeout 600 bash source/scripts/emulator-smoke.sh v14/MX-Auto-Switch-v14-signed.apk v15/MX-Auto-Switch-v15-signed.apk | tee "$RUNNER_TEMP/mx-v15-smoke.log"
+          cat "$RUNNER_TEMP/mx-v15-smoke.log" >> "$GITHUB_STEP_SUMMARY"
