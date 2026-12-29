@@ -1,0 +1,696 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index 53df5bf..14c5030 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -21,8 +21,8 @@ android {
+         applicationId 'com.example.mxautoswitch'
+         minSdk 26
+         targetSdk 35
+-        versionCode 14
+-        versionName '14.0.0'
++        versionCode 15
++        versionName '15.0.0'
+     }
+ }
+ 
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 336bc43..b568648 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -5,6 +5,8 @@
+     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
++    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
++    <uses-permission android:name="android.permission.WAKE_LOCK" />
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+ 
+     <queries>
+@@ -35,6 +37,9 @@
+             android:grantUriPermissions="true">
+             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" />
+         </provider>
++        <receiver android:name=".AutoReturnBootReceiver" android:exported="false">
++            <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED" /></intent-filter>
++        </receiver>
+         <service
+             android:name=".BluetoothMonitorService"
+             android:exported="false"
+diff --git a/app/src/main/java/com/example/mxautoswitch/AutoReturnBootReceiver.kt b/app/src/main/java/com/example/mxautoswitch/AutoReturnBootReceiver.kt
+new file mode 100644
+index 0000000..2ca86ed
+--- /dev/null
++++ b/app/src/main/java/com/example/mxautoswitch/AutoReturnBootReceiver.kt
+@@ -0,0 +1,17 @@
++package com.example.mxautoswitch
++
++import android.content.BroadcastReceiver
++import android.content.Context
++import android.content.Intent
++import android.content.pm.PackageManager
++import android.os.Build
++
++class AutoReturnBootReceiver : BroadcastReceiver() {
++    override fun onReceive(context: Context, intent: Intent) {
++        if (intent.action != Intent.ACTION_BOOT_COMPLETED || AutoReturnSettings.load(context) == null) return
++        if (Build.VERSION.SDK_INT >= 31 && context.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) return
++        try { BluetoothMonitorService.start(context) } catch (e: Exception) {
++            LogStore.append(context, "MX Auto Switch", "V15_BOOT_RESTORE_BLOCKED | " + e.javaClass.simpleName, "")
++        }
++    }
++}
+diff --git a/app/src/main/java/com/example/mxautoswitch/AutoReturnSettings.kt b/app/src/main/java/com/example/mxautoswitch/AutoReturnSettings.kt
+new file mode 100644
+index 0000000..ff013c8
+--- /dev/null
++++ b/app/src/main/java/com/example/mxautoswitch/AutoReturnSettings.kt
+@@ -0,0 +1,22 @@
++package com.example.mxautoswitch
++
++import android.content.Context
++import android.bluetooth.BluetoothAdapter
++
++internal object AutoReturnSettings {
++    data class Config(val keyboard: String, val mouse: String, val shell: Boolean)
++    private fun prefs(context: Context) = context.getSharedPreferences("v15_auto_return", Context.MODE_PRIVATE)
++    fun load(context: Context): Config? {
++        val p = prefs(context)
++        if (!p.getBoolean("enabled", false)) return null
++        val keyboard = p.getString("keyboard", "").orEmpty()
++        val mouse = p.getString("mouse", "").orEmpty()
++        if (!BluetoothAdapter.checkBluetoothAddress(keyboard) || !BluetoothAdapter.checkBluetoothAddress(mouse) || keyboard == mouse) return null
++        return Config(keyboard, mouse, p.getBoolean("shell", false))
++    }
++    fun save(context: Context, config: Config) {
++        prefs(context).edit().putBoolean("enabled", true).putString("keyboard", config.keyboard)
++            .putString("mouse", config.mouse).putBoolean("shell", config.shell).apply()
++    }
++    fun clear(context: Context) { prefs(context).edit().putBoolean("enabled", false).apply() }
++}
+diff --git a/app/src/main/java/com/example/mxautoswitch/BluetoothMonitorService.kt b/app/src/main/java/com/example/mxautoswitch/BluetoothMonitorService.kt
+index f69320f..9697d11 100644
+--- a/app/src/main/java/com/example/mxautoswitch/BluetoothMonitorService.kt
++++ b/app/src/main/java/com/example/mxautoswitch/BluetoothMonitorService.kt
+@@ -27,26 +27,34 @@ class BluetoothMonitorService : Service() {
+     private var armed = false
+     private var keyboardAddress = ""
+     private var mouseAddress = ""
+-    private var trigger = ReturnTrigger()
++    private var trigger = ReturnTrigger(true)
++    private var shellMode = false
++    private lateinit var local: VendorGattProbe
++    private val switching get() = shell.isActive || local.isActive
+     private val acl = mutableMapOf<String, Boolean>()
+-    private var armedUntil = 0L
+     private var keyDisconnectAt = 0L
++    private var wake: android.os.PowerManager.WakeLock? = null
++    private fun holdBriefly() {
++        try {
++            if (wake == null) wake = getSystemService(android.os.PowerManager::class.java)?.newWakeLock(
++                android.os.PowerManager.PARTIAL_WAKE_LOCK, "MXAutoSwitch:Return")?.apply { setReferenceCounted(false) }
++            wake?.acquire(35000L)
++        } catch (_: Exception) {}
++    }
++    private fun releaseWake() { try { if (wake?.isHeld == true) wake?.release() } catch (_: Exception) {} }
++
+     private var lastPresence: Pair<Presence, Presence>? = null
+     private val tick = object : Runnable {
+         override fun run() {
+-            if (armed || shell.isActive) {
+-                if (armed && android.os.SystemClock.elapsedRealtime() >= armedUntil) {
+-                    armed = false
+-                    handler.removeCallbacks(settle)
+-                    publish("자동 복귀 대기 만료 · 다시 시작하세요")
+-                } else evaluate()
+-                handler.postDelayed(this, 500)
++            if (armed || switching) {
++                evaluate()
++                handler.postDelayed(this, if (switching || (keyDisconnectAt > 0 && android.os.SystemClock.elapsedRealtime() - keyDisconnectAt < 3000L)) 400 else 2500)
+             }
+         }
+     }
+     private fun publish(message: String) {
+         returnStatus = message
+-        LogStore.append(this, "MX Auto Switch", "V14_AUTO_STATUS | $message", mouseAddress)
++        LogStore.append(this, "MX Auto Switch", "V15_AUTO_STATUS | $message", mouseAddress)
+         getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID,
+             NotificationCompat.Builder(this, CHANNEL_ID).setContentTitle("MX Auto Switch")
+                 .setContentText(message).setSmallIcon(android.R.drawable.ic_dialog_info).setOngoing(true).build())
+@@ -56,18 +64,26 @@ class BluetoothMonitorService : Service() {
+     private val adapter get() = getSystemService(BluetoothManager::class.java)?.adapter
+     private val settle = Runnable {
+         val state = presence()
+-        if (armed && android.os.SystemClock.elapsedRealtime() < armedUntil && trigger.consume(state.first != Presence.DISCONNECTED, state.second == Presence.CONNECTED, bluetoothOn() && state.first != Presence.UNKNOWN)) {
+-            armed = false
+-            LogStore.append(this, "MX Mechanical", "V14_AUTO_TRIGGER | keyboard disappeared; channel/intent unknown; one-shot", keyboardAddress)
+-            val permissions = ShizukuProbe.inspect(this)
+-            if (permissions.contains("service=ADB_SHELL") && permissions.contains("shellConnect=true") &&
+-                permissions.contains("shellPrivileged=true") && !shell.isBusy) {
+-                publish("키보드 이탈 감지 · 마우스 2→1 검증 중")
+-                shell.start(mouseAddress, true)
+-            } else publish("자동 복귀 차단 · Shizuku 권한 또는 다른 작업 확인")
+-        } else if (armed) {
+-            publish("자동 복귀 대기 · 두 기기의 휴대폰 연결 확인")
+-        }
++        if (armed && !switching && trigger.consume(state.first != Presence.DISCONNECTED, state.second == Presence.CONNECTED, bluetoothOn() && state.first != Presence.UNKNOWN)) {
++            holdBriefly()
++            LogStore.append(this, "MX Mechanical", "V15_AUTO_TRIGGER | keyboard disappeared; channel/intent unknown; one attempt per reconnect", keyboardAddress)
++            if (shellMode) {
++                val permissions = ShizukuProbe.inspect(this)
++                if (permissions.contains("service=ADB_SHELL") && permissions.contains("shellConnect=true") &&
++                    permissions.contains("shellPrivileged=true") && !shell.isBusy) {
++                    publish("키보드 이탈 감지 · Shizuku 마우스 2→1 검증 중")
++                    shell.start(mouseAddress, true)
++                } else { releaseWake(); publish("자동 복귀 차단 · Shizuku 미실행/권한 확인; 다음 연결 대기") }
++            } else startLocal()
++        } else releaseWake()
++    }
++    private fun startLocal() {
++        try {
++            val target = adapter?.bondedDevices?.singleOrNull { it.address == mouseAddress && DeviceIdentity.role(it.name) == Role.MOUSE }
++            if (target == null) { releaseWake(); publish("일반 권한 · 선택 마우스 페어링 확인 실패"); return }
++            publish("일반 Bluetooth 권한 · HID++ 경로 검증 중")
++            local.start(target, hidOnly = true, returnToLaptop = true)
++        } catch (e: Exception) { releaseWake(); publish("일반 권한 통신 차단 · " + e.javaClass.simpleName) }
+     }
+     private val inputListener = object : InputManager.InputDeviceListener {
+         override fun onInputDeviceAdded(id: Int) = evaluate()
+@@ -84,27 +100,35 @@ class BluetoothMonitorService : Service() {
+     } catch (_: Exception) { Presence.UNKNOWN to Presence.UNKNOWN }
+ 
+     private fun evaluate() {
+-        if (!armed && !shell.isActive) return
++        if (!armed && !switching) return
+         val state = presence()
+         if (state != lastPresence) {
+-            LogStore.append(this, "MX Auto Switch", "V14_PRESENCE | keyboard=$keyboardAddress ${state.first}; mouse=$mouseAddress ${state.second}", mouseAddress)
++            LogStore.append(this, "MX Auto Switch", "V15_PRESENCE | keyboard=$keyboardAddress ${state.first}; mouse=$mouseAddress ${state.second}", mouseAddress)
+             lastPresence = state
+         }
+         val keyboard = state.first == Presence.CONNECTED
+         val mouse = state.second == Presence.CONNECTED
+         val known = state.first != Presence.UNKNOWN
+         val on = bluetoothOn()
+-        if (shell.isActive && (keyboard || !on || !known)) shell.cancel()
++        if (switching) {
++            if (keyboard || !on || !known) {
++                if (shell.isActive) shell.cancel()
++                if (local.isActive) { local.cancel(); releaseWake(); publish("일반 권한 전환 취소 · 연결 상태 변경") }
++            }
++            return
++        }
+         if (!armed) return
+         if (keyboard || !mouse || !on || !known) handler.removeCallbacks(settle)
++        if (keyboard || !on || !mouse) releaseWake()
+         // A fresh, exact ACL departure can precede GATT/InputManager updates.
+         // Tolerate at most three seconds of conflicting keyboard evidence, never consume it.
+         if (!known && on && mouse && acl[keyboardAddress] == false && keyDisconnectAt > 0 &&
+             android.os.SystemClock.elapsedRealtime() - keyDisconnectAt < 3000L &&
+             returnStatus == "자동 복귀 대기 중 · 키보드 1번을 누르세요") return
+         if (trigger.observe(keyboard, mouse, on && known)) {
+-            publish("키보드 연결 해제 감지 · 1.5초 확인 중")
+-            handler.postDelayed(settle, 1500)
++            holdBriefly()
++            publish("키보드 연결 해제 감지 · 1초 확인 중")
++            handler.postDelayed(settle, 1000)
+         } else if (keyboard && mouse && on && returnStatus != "자동 복귀 대기 중 · 키보드 1번을 누르세요") {
+             publish("자동 복귀 대기 중 · 키보드 1번을 누르세요")
+         } else if (!mouse || !known) {
+@@ -117,7 +141,7 @@ class BluetoothMonitorService : Service() {
+     private val bluetoothReceiver = object : BroadcastReceiver() {
+         override fun onReceive(context: Context, intent: Intent) {
+             if (intent.action == BluetoothAdapter.ACTION_STATE_CHANGED) {
+-                if (!bluetoothOn()) { acl.clear(); armed = false; handler.removeCallbacks(settle); if (::shell.isInitialized) shell.cancel(); publish("블루투스 꺼짐 · 자동 복귀 해제") }
++                if (!bluetoothOn()) { acl.clear(); trigger = ReturnTrigger(true); handler.removeCallbacks(settle); shell.cancel(); local.cancel(); releaseWake(); publish("블루투스 꺼짐 · 다시 켜면 연결 대기") } else evaluate()
+                 return
+             }
+             if (intent.action != BluetoothDevice.ACTION_ACL_CONNECTED &&
+@@ -140,7 +164,10 @@ class BluetoothMonitorService : Service() {
+                     if (address == keyboardAddress) keyDisconnectAt =
+                         if (acl[address] == false) android.os.SystemClock.elapsedRealtime() else 0L
+                     LogStore.append(this@BluetoothMonitorService, name, event, address)
+-                    if (address == keyboardAddress || address == mouseAddress) evaluate()
++                    if (address == keyboardAddress || address == mouseAddress) {
++                        evaluate()
++                        if (armed) { handler.removeCallbacks(tick); handler.postDelayed(tick, 400) }
++                    }
+                 }
+             } catch (_: SecurityException) {
+                 LogStore.append(this@BluetoothMonitorService, "권한 확인 불가", "PERMISSION_ERROR", "")
+@@ -150,8 +177,12 @@ class BluetoothMonitorService : Service() {
+ 
+     override fun onCreate() {
+         super.onCreate()
+-        shell = ShellHidClient(this, onStatus = { publish(it) },
++        shell = ShellHidClient(this, onStatus = { if (it.startsWith("V11_SHELL_CLIENT_COMPLETE")) releaseWake(); publish(it) },
+             onEvent = { address, event -> LogStore.append(this, "MX Master 3S", event, address) })
++        local = VendorGattProbe(this, onUpdate = {}, onFinish = { result, detail ->
++            releaseWake()
++            publish("일반 권한 | $result | $detail")
++        })
+         inputManager?.registerInputDeviceListener(inputListener, handler)
+         createNotificationChannel()
+         val notification: Notification = NotificationCompat.Builder(this, CHANNEL_ID)
+@@ -183,30 +214,40 @@ class BluetoothMonitorService : Service() {
+     }
+ 
+     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+-        if (intent?.action == "ARM_RETURN" && !shell.isActive) {
+-            handler.removeCallbacks(settle)
+-            keyboardAddress = intent.getStringExtra("keyboard").orEmpty()
+-            mouseAddress = intent.getStringExtra("mouse").orEmpty()
+-            trigger = ReturnTrigger()
+-            lastPresence = null
+-            keyDisconnectAt = 0L
+-            val (keyboard, mouse) = presence()
+-            armed = bluetoothOn() && !shell.isBusy
+-            armedUntil = android.os.SystemClock.elapsedRealtime() + 10 * 60 * 1000L
+-            LogStore.append(this, "MX Mechanical", "V14_AUTO_ARM | armed=$armed keyboard=$keyboard mouse=$mouse", keyboardAddress)
+-            publish(if (armed) "자동 복귀 준비 · 두 기기의 휴대폰 연결 확인" else "자동 복귀 준비 실패 · 블루투스/다른 작업 확인")
+-            handler.removeCallbacks(tick)
+-            if (armed) { evaluate(); handler.postDelayed(tick, 500) }
++        if (intent?.action == "ARM_RETURN" && !switching) {
++            val keyboard = intent.getStringExtra("keyboard").orEmpty()
++            val mouse = intent.getStringExtra("mouse").orEmpty()
++            if (BluetoothAdapter.checkBluetoothAddress(keyboard) && BluetoothAdapter.checkBluetoothAddress(mouse) && keyboard != mouse)
++                AutoReturnSettings.save(this, AutoReturnSettings.Config(keyboard, mouse, intent.getBooleanExtra("shell", false)))
++        }
++        if (!switching && (!armed || intent?.action == "ARM_RETURN")) {
++            val config = AutoReturnSettings.load(this)
++            if (config != null) {
++                handler.removeCallbacks(settle)
++                keyboardAddress = config.keyboard
++                mouseAddress = config.mouse
++                shellMode = config.shell
++                trigger = ReturnTrigger(true)
++                lastPresence = null
++                keyDisconnectAt = 0L
++                armed = true
++                publish("상시 자동 복귀 준비 · " + if (shellMode) "Shizuku 모드" else "일반 권한 모드")
++                handler.removeCallbacks(tick)
++                evaluate()
++                handler.postDelayed(tick, 2500)
++            }
+         }
+-        return START_NOT_STICKY
++        return if (armed) START_STICKY else START_NOT_STICKY
+     }
+ 
+     override fun onDestroy() {
+         armed = false
++        releaseWake()
+         returnStatus = "자동 복귀 해제"
+         handler.removeCallbacksAndMessages(null)
+         inputManager?.unregisterInputDeviceListener(inputListener)
+         if (::shell.isInitialized) shell.close()
++        if (::local.isInitialized) local.cancel()
+         if (receiverRegistered) unregisterReceiver(bluetoothReceiver)
+         LogStore.append(this, "진단 서비스", "MONITOR_STOPPED", "")
+         super.onDestroy()
+@@ -235,12 +276,13 @@ class BluetoothMonitorService : Service() {
+             ContextCompat.startForegroundService(context, Intent(context, BluetoothMonitorService::class.java))
+         }
+ 
+-        fun armReturn(context: Context, keyboard: String, mouse: String) {
++        fun armReturn(context: Context, keyboard: String, mouse: String, shell: Boolean = false) {
+             ContextCompat.startForegroundService(context, Intent(context, BluetoothMonitorService::class.java)
+-                .setAction("ARM_RETURN").putExtra("keyboard", keyboard).putExtra("mouse", mouse))
++                .setAction("ARM_RETURN").putExtra("keyboard", keyboard).putExtra("mouse", mouse).putExtra("shell", shell))
+         }
+ 
+         fun stop(context: Context) {
++            AutoReturnSettings.clear(context)
+             context.stopService(Intent(context, BluetoothMonitorService::class.java))
+         }
+     }
+diff --git a/app/src/main/java/com/example/mxautoswitch/MainActivity.kt b/app/src/main/java/com/example/mxautoswitch/MainActivity.kt
+index 8cfedc9..fd67572 100644
+--- a/app/src/main/java/com/example/mxautoswitch/MainActivity.kt
++++ b/app/src/main/java/com/example/mxautoswitch/MainActivity.kt
+@@ -38,13 +38,12 @@ class MainActivity : Activity() {
+         override fun run() {
+             refreshLog()
+             autoStatus.text = BluetoothMonitorService.returnStatus
+-            handler.postDelayed(this, 500)
++            handler.postDelayed(this, 2000)
+         }
+     }
+ 
+     override fun onCreate(savedInstanceState: Bundle?) {
+         super.onCreate(savedInstanceState)
+-        window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+         buildUi()
+         probe = GattProbe(this) { result ->
+             status.text = result
+@@ -89,7 +88,7 @@ class MainActivity : Activity() {
+             setBackgroundColor(0xFFF7F8FA.toInt())
+         }
+         val title = TextView(this).apply {
+-            text = "MX Auto Switch v14\nBluetooth Diagnostic"
++            text = "MX Auto Switch v15"
+             textSize = 25f
+             setTextColor(0xFF111827.toInt())
+             setPadding(0, 0, 0, 16)
+@@ -109,22 +108,29 @@ class MainActivity : Activity() {
+             setPadding(0, 0, 0, 12)
+         }
+         root.addView(autoStatus)
+-        root.addView(makeButton("V14 마우스 노트북 복귀 테스트 (2→1)") { selectReturn(false) })
+-        root.addView(makeButton("V14 키보드 연동 자동 복귀 (1회)") { selectReturn(true) })
++        root.addView(makeButton("상시 자동 복귀 · 일반 Bluetooth 권한") { selectReturn(true, false) })
++        root.addView(makeButton("상시 자동 복귀 · Shizuku 모드") { selectReturn(true, true) })
++        root.addView(makeButton("마우스 노트북 복귀 테스트 · 일반 권한") { selectReturn(false, false) })
++        root.addView(makeButton("마우스 노트북 복귀 테스트 · Shizuku") { selectReturn(false, true) })
+         root.addView(makeButton("자동 복귀 해제") { BluetoothMonitorService.stop(this); autoStatus.text = "자동 복귀 해제 요청" })
+-        root.addView(makeButton("감지 시작") { startMonitoring() })
+-        root.addView(makeButton("감지 중지") { BluetoothMonitorService.stop(this); status.text = "감지 서비스 중지 요청됨" })
+-        root.addView(makeButton("마우스 GATT 권한 진단 (v2)") { selectMouseForProbe(false) })
+-        root.addView(makeButton("V11 Shizuku HID 진단") { selectShellMouse() })
+-        root.addView(makeButton("V11 진단 시작 (원시 HEX 포함)") { selectMouseForProbe(true, true) })
+-        root.addView(makeButton("V11 진단 시작 (원시 HEX 제외)") { selectMouseForProbe(true, false) })
+-        root.addView(makeButton("진단 중지") {
++        val diagnostics = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = android.view.View.GONE }
++        root.addView(makeButton("고급 진단 표시 / 숨기기") {
++            diagnostics.visibility = if (diagnostics.visibility == android.view.View.VISIBLE) android.view.View.GONE else android.view.View.VISIBLE
++        })
++        root.addView(diagnostics)
++        diagnostics.addView(makeButton("감지 시작") { startMonitoring() })
++        diagnostics.addView(makeButton("감지 중지") { BluetoothMonitorService.stop(this); status.text = "감지 서비스 중지 요청됨" })
++        diagnostics.addView(makeButton("마우스 GATT 권한 진단 (v2)") { selectMouseForProbe(false) })
++        diagnostics.addView(makeButton("V11 Shizuku HID 진단") { selectShellMouse() })
++        diagnostics.addView(makeButton("V11 진단 시작 (원시 HEX 포함)") { selectMouseForProbe(true, true) })
++        diagnostics.addView(makeButton("V11 진단 시작 (원시 HEX 제외)") { selectMouseForProbe(true, false) })
++        diagnostics.addView(makeButton("진단 중지") {
+             probe.cancel()
+             vendorProbe.cancel()
+             if (shellClient.isActive) shellClient.cancel()
+             else status.text = "진단 중지됨 · 저장된 로그는 유지"
+         })
+-        root.addView(makeButton("추가 진단 도구 (HCI / Shizuku)") { advancedTools() })
++        diagnostics.addView(makeButton("추가 진단 도구 (HCI / Shizuku)") { advancedTools() })
+         root.addView(makeButton("CSV 내보내기 / 공유") { exportCsv() })
+         root.addView(makeButton("로그 초기화") {
+             if (shellClient.isActive) { status.text = "Shizuku 진단 종료 후 기록을 삭제하세요."; return@makeButton }
+@@ -185,6 +191,7 @@ class MainActivity : Activity() {
+     }
+ 
+     private fun selectMouseForProbe(advanced: Boolean, capture: Boolean = false) {
++        if (AutoReturnSettings.load(this) != null) { status.text = "자동 복귀를 해제한 뒤 진단하세요."; return }
+         if (shellClient.isActive) { status.text = "Shizuku 진단 중입니다"; return }
+         if (!hasBluetoothPermission()) {
+             requestNeededPermissions()
+@@ -236,10 +243,10 @@ class MainActivity : Activity() {
+         }
+     }
+ 
+-    private fun selectReturn(auto: Boolean) {
++    private fun selectReturn(auto: Boolean, useShell: Boolean) {
+         fun blocked(message: String, detail: String = "") {
+             status.text = message
+-            LogStore.append(this, "MX Auto Switch", "V14_RETURN_BLOCKED | $message | $detail", "")
++            LogStore.append(this, "MX Auto Switch", "V15_RETURN_BLOCKED | $message | $detail", "")
+             AlertDialog.Builder(this).setTitle("복귀 준비 확인").setMessage(message + if (detail.isBlank()) "" else "\n\n$detail")
+                 .setPositiveButton("확인", null).show()
+         }
+@@ -248,11 +255,13 @@ class MainActivity : Activity() {
+             blocked("블루투스 권한이 필요합니다. 허용한 후 다시 눌러 주세요.")
+             requestNeededPermissions(); return
+         }
+-        val permission = ShizukuProbe.inspect(this)
+-        if (!permission.contains("service=ADB_SHELL") || !permission.contains("shellConnect=true") ||
+-            !permission.contains("shellPrivileged=true")) {
+-            blocked("Shizuku 실행/권한 확인 필요", permission)
+-            return
++        if (useShell) {
++            val permission = ShizukuProbe.inspect(this)
++            if (!permission.contains("service=ADB_SHELL") || !permission.contains("shellConnect=true") ||
++                !permission.contains("shellPrivileged=true")) {
++                blocked("Shizuku 실행/권한 확인 필요", permission)
++                return
++            }
+         }
+         try {
+             val adapter = getSystemService(BluetoothManager::class.java)?.adapter
+@@ -263,18 +272,18 @@ class MainActivity : Activity() {
+             if (mice.isEmpty() || (auto && keys.isEmpty())) {
+                 blocked("필요한 MX 장치 페어링이 확인되지 않았습니다."); return
+             }
+-            LogStore.append(this, "MX Auto Switch", "V14_CANDIDATES | " +
++            LogStore.append(this, "MX Auto Switch", "V15_CANDIDATES | " +
+                 (keys + mice).joinToString(" / ") { "${it.name} ${it.address} GATT=${it.gatt}" }, "")
+             fun confirm(address: String, keyboard: String?) {
+-                AlertDialog.Builder(this).setTitle(if (auto) "키보드 연동 자동 복귀 (1회)" else "마우스 2→1 복귀 테스트")
+-                    .setMessage(if (auto) "채널 2가 휴대폰, 1이 노트북인지 확인하세요. 시작 후 두 기기가 휴대폰에 연결되면 대기 중으로 표시됩니다. 그때 키보드 1번을 누르세요. 연결 이탈은 Easy-Switch의 간접 신호이며 전원 차단/범위 이탈에도 반응할 수 있습니다. 10분 이내 한 번만 동작합니다.\n선택 키보드: $keyboard\n선택 마우스: $address"
++                AlertDialog.Builder(this).setTitle(if (auto) "키보드 연동 상시 자동 복귀" else "마우스 2→1 복귀 테스트")
++                    .setMessage((if (useShell) "Shizuku 모드 (개발자 옵션 필요할 수 있음)\n\n" else "일반 Bluetooth 권한 모드 (실기기 지원 여부 미확인, Shizuku 사용 안 함)\n\n") + if (auto) "채널 2가 휴대폰, 1이 노트북인지 확인하세요. 시작 후 두 기기가 휴대폰에 연결되면 대기 중으로 표시됩니다. 그때 키보드 1번을 누르세요. 연결 이탈은 Easy-Switch의 간접 신호이며 전원 차단/범위 이탈에도 반응할 수 있습니다. 매번 두 장치가 다시 연결되면 재준비합니다. 앱을 닫아도 알림 서비스가 유지되며, 자동 복귀 해제로 중지할 수 있습니다.\n선택 키보드: $keyboard\n선택 마우스: $address"
+                     else "채널 2가 휴대폰, 1이 노트북인지 확인하세요. 현재 채널 및 HID++ 경로를 검증해 한 번만 전환하고, 8초간 오류/연결 상태를 확인합니다. 노트북 포인터 동작은 직접 확인하세요." + "\n선택 마우스: $address")
+                     .setNegativeButton("취소", null)
+                     .setPositiveButton("시작") { _, _ ->
+                         probe.cancel(); vendorProbe.cancel()
+                         try {
+                             if (auto) {
+-                                BluetoothMonitorService.armReturn(this, requireNotNull(keyboard), address)
++                                BluetoothMonitorService.armReturn(this, requireNotNull(keyboard), address, useShell)
+                                 autoStatus.text = "자동 복귀 준비 요청 중…"
+                             } else {
+                                 val live = LiveDevices.snapshot(this)
+@@ -285,7 +294,8 @@ class MainActivity : Activity() {
+                                 }
+                                 BluetoothMonitorService.stop(this)
+                                 BluetoothMonitorService.start(this)
+-                                shellClient.start(address, true)
++                                if (useShell) shellClient.start(address, true)
++                                else vendorProbe.start(requireNotNull(adapter).getRemoteDevice(address), hidOnly = true, returnToLaptop = true)
+                             }
+                         } catch (e: Exception) { blocked("복귀 시작 실패", e.javaClass.simpleName) }
+                     }.show()
+@@ -306,6 +316,7 @@ class MainActivity : Activity() {
+     }
+ 
+     private fun selectShellMouse() {
++        if (AutoReturnSettings.load(this) != null) { status.text = "자동 복귀를 해제한 뒤 진단하세요."; return }
+         if (shellClient.isActive) { status.text = "Shizuku 진단 중입니다"; return }
+         if (!hasBluetoothPermission()) {
+             status.text = "블루투스 권한을 먼저 허용해 주세요."
+diff --git a/app/src/main/java/com/example/mxautoswitch/ReturnTrigger.kt b/app/src/main/java/com/example/mxautoswitch/ReturnTrigger.kt
+index dadbfe4..35d46b2 100644
+--- a/app/src/main/java/com/example/mxautoswitch/ReturnTrigger.kt
++++ b/app/src/main/java/com/example/mxautoswitch/ReturnTrigger.kt
+@@ -1,12 +1,13 @@
+ package com.example.mxautoswitch
+ 
+ /** Session only. A disappearance is a proxy, not proof of an Easy-Switch key. */
+-internal class ReturnTrigger {
++internal class ReturnTrigger(private val continuous: Boolean = false) {
+     private var ready = false
+     private var pending = false
+     private var used = false
+ 
+     fun observe(keyboard: Boolean, mouse: Boolean, bluetooth: Boolean): Boolean {
++        if (used && continuous && keyboard && mouse && bluetooth) used = false
+         if (!bluetooth || !mouse || used) { pending = false; ready = false; return false }
+         if (keyboard) { ready = true; pending = false; return false }
+         if (ready && !pending) { pending = true; ready = false; return true }
+diff --git a/app/src/main/java/com/example/mxautoswitch/ShellHidClient.kt b/app/src/main/java/com/example/mxautoswitch/ShellHidClient.kt
+index e003def..dd5015f 100644
+--- a/app/src/main/java/com/example/mxautoswitch/ShellHidClient.kt
++++ b/app/src/main/java/com/example/mxautoswitch/ShellHidClient.kt
+@@ -16,7 +16,7 @@ internal class ShellHidClient(
+ ) {
+     private val handler = Handler(Looper.getMainLooper())
+     private val args = Shizuku.UserServiceArgs(ComponentName(context, ShellHidService::class.java))
+-        .processNameSuffix("mx_hid_v14").version(14).daemon(false).debuggable(false)
++        .processNameSuffix("mx_hid_v15").version(15).daemon(false).debuggable(false)
+     private var connection: ServiceConnection? = null
+     private var remote: IShellHidService? = null
+     private var activeAddress = ""
+diff --git a/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt b/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt
+index b1fc239..05b4217 100644
+--- a/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt
++++ b/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt
+@@ -19,11 +19,13 @@ internal class VendorGattProbe(
+     private val onUpdate: (String) -> Unit,
+     private val useProvidedContext: Boolean = false,
+     private val eventSink: ((String, String, String, String) -> Unit)? = null,
+-    private val verifiedShell: Boolean = false
++    private val verifiedShell: Boolean = false,
++    private val onFinish: ((String, String) -> Unit)? = null
+ ) {
+     // The Shizuku process must use the verified shell attribution context, not
+     // an applicationContext that could refer to a different package.
+     private val app = if (useProvidedContext) context else context.applicationContext ?: context
++    val isActive get() = device != null
+     private var returnToLaptop = false
+     private var switchAttempted = false
+     private var switchAccepted = false
+@@ -91,7 +93,7 @@ internal class VendorGattProbe(
+         cancel()
+         device = target
+         this.hidOnly = hidOnly
+-        this.returnToLaptop = returnToLaptop && verifiedShell && hidOnly
++        this.returnToLaptop = returnToLaptop && hidOnly
+         switchAttempted = false
+         switchAccepted = false
+         switchFeature = null
+@@ -110,6 +112,7 @@ internal class VendorGattProbe(
+         initialReads.clear()
+         reread = false
+         mapVerified = false
++        log("V15_TRANSPORT", if (verifiedShell) "verified shell" else "ordinary app UID; no privilege elevation")
+         log("V11_START", "hidOnly=$hidOnly rawHex=$captureVendorRead; 최대 3가지 GATT 연결 모드; 확인된 HID++ 경로에서만 조회")
+         snapshot()
+         connectAttempt(0)
+@@ -157,7 +160,7 @@ internal class VendorGattProbe(
+                     } else if (status != BluetoothGatt.GATT_SUCCESS || newState == BluetoothProfile.STATE_DISCONNECTED) {
+                         if (phase == "connect" && returnToLaptop) finish("SWITCH_BLOCKED", "선택한 연결 실패 status=$status; 재연결/전환 없음")
+                         else if (phase == "connect") retryConnection("status=$status state=$newState")
+-                        else if (switchAttempted) finish(if (switchAccepted && status == 0 && newState == BluetoothProfile.STATE_DISCONNECTED) "SWITCH_GATT_ENDED_PC_UNCONFIRMED" else "SWITCH_GATT_ERROR_PC_UNCONFIRMED",
++                        else if (switchAttempted) finish(if (switchAck && switchAccepted && status in listOf(0, 19) && newState == BluetoothProfile.STATE_DISCONNECTED) "SWITCH_LINK_ENDED_PC_UNCONFIRMED" else "SWITCH_GATT_ERROR_PC_UNCONFIRMED",
+                             "전환 API 접수=$switchAccepted ATT=$switchAck HIDreply=$switchReply; GATT 연결 종료 status=$status elapsedMs=${SystemClock.elapsedRealtime()-switchStarted}; PC 연결 확인 필요")
+                         else finish("UNKNOWN", "연결 종료 phase=$phase status=$status state=$newState")
+                     }
+@@ -530,7 +533,7 @@ internal class VendorGattProbe(
+     private fun performSwitch(index: Int, info: HidppDiagnostic.HostInfo) {
+         val c = output
+         val bytes = HidppDiagnostic.returnToLaptop(index, info)
+-        if (!returnToLaptop || !verifiedShell || switchAttempted || SystemClock.elapsedRealtime() > switchDeadline ||
++        if (!returnToLaptop || switchAttempted || SystemClock.elapsedRealtime() > switchDeadline ||
+             featureVersion != 1 || routeEvidence.featureIndex() != index ||
+             routeEvidence.verdict() != ShellRouteEvidence.Verdict.CHANGE_HOST_ADVERTISED ||
+             c == null || routeEvidence.route()?.outputInstance != c.instanceId ||
+@@ -641,6 +644,7 @@ internal class VendorGattProbe(
+         log("CHANGE_HOST_RESULT", "$result | $detail")
+         log("V11_COMPLETE", "완료 · $result · " + if (switchAttempted) "PC 연결 미확인" else "실제 채널 전환 미실행")
+         cancel()
++        onFinish?.invoke(result, detail)
+     }
+ 
+     fun cancel() {
+diff --git a/app/src/test/java/com/example/mxautoswitch/ReturnTriggerTest.kt b/app/src/test/java/com/example/mxautoswitch/ReturnTriggerTest.kt
+index c6fe964..2327640 100644
+--- a/app/src/test/java/com/example/mxautoswitch/ReturnTriggerTest.kt
++++ b/app/src/test/java/com/example/mxautoswitch/ReturnTriggerTest.kt
+@@ -4,6 +4,26 @@ import org.junit.Assert.*
+ import org.junit.Test
+ 
+ class ReturnTriggerTest {
++    @Test fun continuousRequiresFreshReconnectForEveryAttempt() {
++        val t = ReturnTrigger(true)
++        repeat(3) {
++            assertFalse(t.observe(true, true, true))
++            assertTrue(t.observe(false, true, true))
++            assertTrue(t.consume(false, true, true))
++            assertFalse(t.observe(false, true, true))
++            assertFalse(t.consume(false, true, true))
++            assertFalse(t.observe(false, false, true))
++            assertFalse(t.observe(false, true, true))
++        }
++    }
++    @Test fun continuousDoesNotArmWithOnlyOneDeviceOrBluetoothOff() {
++        val t = ReturnTrigger(true)
++        assertFalse(t.observe(true, false, true))
++        assertFalse(t.observe(false, true, true))
++        assertFalse(t.observe(true, true, false))
++        assertFalse(t.observe(false, true, true))
++        assertFalse(t.consume(false, true, true))
++    }
+     @Test fun onlyFreshDeparture() {
+         val t = ReturnTrigger()
+         assertFalse(t.observe(false, true, true))
+diff --git a/scripts/emulator-smoke.sh b/scripts/emulator-smoke.sh
+index def5e17..298b73c 100755
+--- a/scripts/emulator-smoke.sh
++++ b/scripts/emulator-smoke.sh
+@@ -2,12 +2,12 @@
+ # This test is for an isolated, freshly created CI emulator only.
+ set -euo pipefail
+ PKG=com.example.mxautoswitch
+-V13="$1"
+-V14="$2"
++V14="$1"
++V15="$2"
+ SERIAL="${ANDROID_SERIAL:-emulator-5558}"
+ [[ "$SERIAL" == emulator-* ]] || { echo "Refusing non-emulator device"; exit 1; }
+ ADB=(adb -s "$SERIAL")
+-test -f "$V13" && test -f "$V14"
++test -f "$V14" && test -f "$V15"
+ 
+ timeout 180 "${ADB[@]}" wait-for-device
+ for i in $(seq 1 100); do
+@@ -16,25 +16,25 @@ for i in $(seq 1 100); do
+ done
+ test "$(timeout 8 "${ADB[@]}" shell getprop sys.boot_completed | tr -d '\r')" = 1
+ # Verify the exact named CI AVD before performing any install or data write.
+-timeout 10 "${ADB[@]}" emu avd name | tr -d '\r' | grep -Fx mx-v14
++timeout 10 "${ADB[@]}" emu avd name | tr -d '\r' | grep -Fx mx-v15
+ timeout 10 "${ADB[@]}" shell input keyevent 82
+ timeout 15 "${ADB[@]}" shell wm size 1080x2400
+ timeout 15 "${ADB[@]}" shell wm density 420
+ 
+ tmp=$(mktemp -d)
+ trap 'rm -rf "$tmp"' EXIT
+-timeout 90 "${ADB[@]}" install -g "$V13"
+-timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=13([[:space:]]|$)'
++timeout 90 "${ADB[@]}" install -g "$V14"
++timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=14([[:space:]]|$)'
+ 
+ # Seed a synthetic fixture into the fresh emulator only, then verify exact bytes
+ # before and after updating. Never modify the actual user's files or devices.
+-printf 'timestamp,device,event,address\n"2000-01-01","fixture","V13_UPGRADE_MARKER",""\n' > "$tmp/expected.csv"
++printf 'timestamp,device,event,address\n"2000-01-01","fixture","V14_UPGRADE_MARKER",""\n' > "$tmp/expected.csv"
+ cat "$tmp/expected.csv" | timeout 15 "${ADB[@]}" shell -T "run-as $PKG sh -c 'mkdir -p files && cat > files/bluetooth_events.csv'"
+ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat files/bluetooth_events.csv > "$tmp/before.csv"
+ cmp "$tmp/expected.csv" "$tmp/before.csv"
+ 
+-timeout 90 "${ADB[@]}" install -r -g "$V14"
+-timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=14([[:space:]]|$)'
++timeout 90 "${ADB[@]}" install -r -g "$V15"
++timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=15([[:space:]]|$)'
+ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat files/bluetooth_events.csv > "$tmp/after.csv"
+ cmp "$tmp/expected.csv" "$tmp/after.csv"
+ 
+@@ -43,7 +43,7 @@ sleep 3
+ timeout 15 "${ADB[@]}" shell pidof "$PKG" | grep -E '[0-9]+'
+ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat files/bluetooth_events.csv > "$tmp/launched.csv"
+ cmp "$tmp/expected.csv" "$tmp/launched.csv"
+-echo "PASS: exact V13 install, signed V14 upgrade, byte-for-byte CSV retention and launch"
++echo "PASS: exact V14 install, signed V15 upgrade, byte-for-byte CSV retention and launch"
+ 
+ dump_ui() {
+   local out="$1"
+@@ -63,16 +63,16 @@ python3 - "$tmp/main.xml" "$tmp/click.txt" <<'PY'
+ import re, sys, xml.etree.ElementTree as ET
+ nodes = list(ET.parse(sys.argv[1]).getroot().iter('node'))
+ texts = [n.get('text', '') for n in nodes]
+-assert any('MX Auto Switch v14' in t for t in texts), texts
++assert any('MX Auto Switch v15' in t for t in texts), texts
+ assert any('마우스 노트북 복귀 테스트' in t for t in texts), texts
+-assert any('키보드 연동 자동 복귀' in t for t in texts), texts
+-button = next((n for n in nodes if 'v14 키보드 연동 자동 복귀' in n.get('text', '').casefold()), None)
++assert any('상시 자동 복귀 · 일반 Bluetooth 권한' in t for t in texts), texts
++button = next((n for n in nodes if '상시 자동 복귀 · 일반 Bluetooth 권한' in n.get('text', '')), None)
+ assert button is not None, texts
+ bounds = [int(x) for x in re.findall(r'\d+', button.get('bounds', ''))]
+ assert len(bounds) == 4 and bounds[2] > bounds[0] and bounds[3] > bounds[1], bounds
+ with open(sys.argv[2], 'w') as f:
+     f.write(f'{(bounds[0] + bounds[2])//2} {(bounds[1] + bounds[3])//2}\n')
+-print('PASS: V14 main activity, both return controls visible')
++print('PASS: V15 main activity, both return controls visible')
+ PY
+ read -r x y < "$tmp/click.txt"
+ timeout 10 "${ADB[@]}" shell input tap "$x" "$y"
+@@ -82,10 +82,10 @@ dump_ui "$tmp/diagnostic.xml"
+ python3 - "$tmp/diagnostic.xml" <<'PY'
+ import sys, xml.etree.ElementTree as ET
+ nodes = list(ET.parse(sys.argv[1]).getroot().iter('node'))
+-assert any(n.get('package') == 'com.example.mxautoswitch' for n in nodes), 'App not visible after Shizuku diagnostic tap'
++assert any(n.get('package') == 'com.example.mxautoswitch' for n in nodes), 'App not visible after ordinary Bluetooth mode tap'
+ texts = [n.get('text', '') for n in nodes]
+ assert any('복귀 준비 확인' in t for t in texts), texts
+-assert any('Shizuku 실행/권한 확인 필요' in t or '블루투스 권한' in t for t in texts), texts
+-print('PASS: Shizuku button displays unavailable/permission-required status without a crash or real HID hardware')
++assert any('페어링이 확인되지 않았습니다' in t or '블루투스를 켜 주세요' in t or '블루투스 권한' in t for t in texts), texts
++print('PASS: ordinary Bluetooth button displays missing device/permission status without Shizuku without a crash or real HID hardware')
+ PY
+-echo 'PASS: exact V13 install, signed V14 upgrade, byte-for-byte CSV retention, version, launch and UI smoke'
++echo 'PASS: exact V14 install, signed V15 upgrade, byte-for-byte CSV retention, version, launch and UI smoke'
