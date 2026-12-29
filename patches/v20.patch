@@ -1,0 +1,329 @@
+diff --git a/app/build.gradle b/app/build.gradle
+index af88879..8ba1edf 100644
+--- a/app/build.gradle
++++ b/app/build.gradle
+@@ -21,8 +21,8 @@ android {
+         applicationId 'com.example.mxautoswitch'
+         minSdk 26
+         targetSdk 35
+-        versionCode 19
+-        versionName '19.0.0'
++        versionCode 20
++        versionName '20.0.0'
+     }
+ }
+ 
+diff --git a/app/src/main/java/com/example/mxautoswitch/MainActivity.kt b/app/src/main/java/com/example/mxautoswitch/MainActivity.kt
+index 9a34bf6..d2862ce 100644
+--- a/app/src/main/java/com/example/mxautoswitch/MainActivity.kt
++++ b/app/src/main/java/com/example/mxautoswitch/MainActivity.kt
+@@ -88,7 +88,7 @@ class MainActivity : Activity() {
+             setBackgroundColor(0xFFF7F8FA.toInt())
+         }
+         val title = TextView(this).apply {
+-            text = "MX Auto Switch v19"
++            text = "MX Auto Switch v20"
+             textSize = 25f
+             setTextColor(0xFF111827.toInt())
+             setPadding(0, 0, 0, 16)
+@@ -112,6 +112,7 @@ class MainActivity : Activity() {
+         root.addView(makeButton("상시 자동 복귀 · Shizuku 모드") { selectReturn(true, true) })
+         root.addView(makeButton("CCCD 공식 API 구독 검증 · 일반 권한") { selectReturn(false, false, true, true) })
+         root.addView(makeButton("전용 GATT 원시 HEX 진단 · 일반 권한") { selectReturn(false, false, true) })
++        root.addView(makeButton("대체 경로·펌웨어 검사 · 읽기 전용") { selectReturn(false, false, inventory = true) })
+         root.addView(makeButton("전용 GATT 읽기 전용 진단 · 일반 권한") { selectReturn(false, false) })
+         root.addView(makeButton("마우스 노트북 복귀 테스트 · Shizuku") { selectReturn(false, true) })
+         root.addView(makeButton("자동 복귀 해제") { BluetoothMonitorService.stop(this); autoStatus.text = "자동 복귀 해제 요청" })
+@@ -245,7 +246,7 @@ class MainActivity : Activity() {
+         }
+     }
+ 
+-    private fun selectReturn(auto: Boolean, useShell: Boolean, capture: Boolean = false, testCccd: Boolean = false) {
++    private fun selectReturn(auto: Boolean, useShell: Boolean, capture: Boolean = false, testCccd: Boolean = false, inventory: Boolean = false) {
+         fun blocked(message: String, detail: String = "") {
+             status.text = message
+             LogStore.append(this, "MX Auto Switch", "V17_RETURN_BLOCKED | $message | $detail", "")
+@@ -279,8 +280,8 @@ class MainActivity : Activity() {
+             LogStore.append(this, "MX Auto Switch", "V17_CANDIDATES | " +
+                 (keys + mice).joinToString(" / ") { "${it.name} ${it.address} GATT=${it.gatt}" }, "")
+             fun confirm(address: String, keyboard: String?) {
+-                AlertDialog.Builder(this).setTitle(if (testCccd) "CCCD 공식 API 구독 검증" else if (!useShell) "전용 GATT 읽기 전용 진단" else if (auto) "키보드 연동 상시 자동 복귀" else "마우스 2→1 복귀 테스트")
+-                    .setMessage(if (testCccd) "휴대폰 채널 2에서 마우스를 유지하세요. 확인된 전용 CCCD에만 표준 알림 활성화(0100) 및 원복(0000)을 시도합니다. 원래 비활성 상태인 경우만 변경합니다. 최대 65초. 연결이 끊기거나 앱이 종료되면 원복이 확인되지 않을 수 있습니다. 완료까지 앱을 닫거나 채널을 바꾸지 마세요. HID++ 쓰기 및 전환은 하지 않습니다. 원시 직접 읽기 HEX는 CSV에 저장됩니다." else (if (useShell) "Shizuku 모드 (개발자 옵션 필요할 수 있음)\n\n" else "일반 Bluetooth 권한 모드 (전용 GATT 읽기/로컬 알림 등록 확인, 원격 쓰기 및 전환 없음, Shizuku 사용 안 함)\n\n") + if (auto) "채널 2가 휴대폰, 1이 노트북인지 확인하세요. 시작 후 두 기기가 휴대폰에 연결되면 대기 중으로 표시됩니다. 그때 키보드 1번을 누르세요. 연결 이탈은 Easy-Switch의 간접 신호이며 전원 차단/범위 이탈에도 반응할 수 있습니다. 매번 두 장치가 다시 연결되면 재준비합니다. 앱을 닫아도 알림 서비스가 유지되며, 자동 복귀 해제로 중지할 수 있습니다.\n선택 키보드: $keyboard\n선택 마우스: $address"
++                AlertDialog.Builder(this).setTitle(if (inventory) "대체 경로·펌웨어 검사" else if (testCccd) "CCCD 공식 API 구독 검증" else if (!useShell) "전용 GATT 읽기 전용 진단" else if (auto) "키보드 연동 상시 자동 복귀" else "마우스 2→1 복귀 테스트")
++                    .setMessage(if (inventory) "채널 2에 연결된 마우스의 모델, 펌웨어, 제품 ID와 서비스 구성을 CSV에 기록합니다. 일련번호는 읽지 않습니다. 알림 설정과 채널은 변경하지 않습니다.\n선택 마우스: $address" else if (testCccd) "휴대폰 채널 2에서 마우스를 유지하세요. 확인된 전용 CCCD에만 표준 알림 활성화(0100) 및 원복(0000)을 시도합니다. 원래 비활성 상태인 경우만 변경합니다. 최대 65초. 연결이 끊기거나 앱이 종료되면 원복이 확인되지 않을 수 있습니다. 완료까지 앱을 닫거나 채널을 바꾸지 마세요. HID++ 쓰기 및 전환은 하지 않습니다. 원시 직접 읽기 HEX는 CSV에 저장됩니다." else (if (useShell) "Shizuku 모드 (개발자 옵션 필요할 수 있음)\n\n" else "일반 Bluetooth 권한 모드 (전용 GATT 읽기/로컬 알림 등록 확인, 원격 쓰기 및 전환 없음, Shizuku 사용 안 함)\n\n") + if (auto) "채널 2가 휴대폰, 1이 노트북인지 확인하세요. 시작 후 두 기기가 휴대폰에 연결되면 대기 중으로 표시됩니다. 그때 키보드 1번을 누르세요. 연결 이탈은 Easy-Switch의 간접 신호이며 전원 차단/범위 이탈에도 반응할 수 있습니다. 매번 두 장치가 다시 연결되면 재준비합니다. 앱을 닫아도 알림 서비스가 유지되며, 자동 복귀 해제로 중지할 수 있습니다.\n선택 키보드: $keyboard\n선택 마우스: $address"
+                     else (if (useShell) "채널 2가 휴대폰, 1이 노트북인지 확인하세요. 현재 채널 및 HID++ 경로를 검증해 한 번만 전환하고, 8초간 오류/연결 상태를 확인합니다. 노트북 포인터 동작은 직접 확인하세요." else ("휴대폰 채널 2에서 전용 GATT 읽기와 알림 등록 상태를 검사합니다. 마우스를 휴대폰에 연결한 상태로 유지하세요. 채널 전환은 하지 않습니다." + if (capture) "\n최대 45초. CCCD 전후 상태와 로컬 알림 등록 결과를 분리해 확인합니다. 원격 CCCD와 특성 쓰기는 하지 않습니다. 안내 시 마우스를 움직이고 스크롤하세요. 원시 HEX 진단: 전용 직접 읽기만 전후 최대 64바이트씩 CSV에 저장합니다. 기기 식별정보가 포함될 수 있으므로 공개 공유하지 마세요. 알림 원시값은 저장하지 않습니다." else "")) + "\n선택 마우스: $address")
+                     .setNegativeButton("취소", null)
+                     .setPositiveButton(if (capture) "동의 후 시작" else "시작") { _, _ ->
+@@ -299,7 +300,7 @@ class MainActivity : Activity() {
+                                 BluetoothMonitorService.stop(this)
+                                 BluetoothMonitorService.start(this)
+                                 if (useShell) shellClient.start(address, true)
+-                                else vendorProbe.start(requireNotNull(adapter).getRemoteDevice(address), captureVendorRead = capture, vendorOnly = true, testCccd = testCccd)
++                                else vendorProbe.start(requireNotNull(adapter).getRemoteDevice(address), captureVendorRead = capture, vendorOnly = true, testCccd = testCccd, inventory = inventory)
+                             }
+                         } catch (e: Exception) { blocked("복귀 시작 실패", e.javaClass.simpleName) }
+                     }.show()
+diff --git a/app/src/main/java/com/example/mxautoswitch/RouteInventory.kt b/app/src/main/java/com/example/mxautoswitch/RouteInventory.kt
+new file mode 100644
+index 0000000..31798e5
+--- /dev/null
++++ b/app/src/main/java/com/example/mxautoswitch/RouteInventory.kt
+@@ -0,0 +1,29 @@
++package com.example.mxautoswitch
++
++internal object RouteInventory {
++    fun standard(id: String) = "0000$id-0000-1000-8000-00805f9b34fb"
++    val info = standard("180a")
++    val fields = listOf("2a24","2a26","2a50").map { standard(it) }
++    fun allowed(service: String?, field: String?) = service == info && field != null && field in fields
++    fun decode(field: String, value: ByteArray): String {
++        if (field !in fields) return "BLOCKED"
++        if (field != standard("2a50")) {
++            if (value.size !in 1..48) return "INVALID"
++            return value.toString(Charsets.US_ASCII).trimEnd('\u0000')
++                .takeIf { it.matches(Regex("[a-zA-Z0-9 ._()+/-]{1,48}")) && it.isNotBlank() } ?: "INVALID"
++        }
++        if (value.size != 7 || value[0].toInt() !in 1..2) return "INVALID"
++        fun word(i: Int) = ((value[i].toInt() and 255) or ((value[i+1].toInt() and 255) shl 8)).toString(16).padStart(4,'0')
++        return "source=${value[0]} vid=${word(1)} pid=${word(3)} rev=${word(5)}"
++    }
++    fun classify(properties: List<Int>): String {
++        val tx = properties.any { it and 12 != 0 }
++        val rx = properties.any { it and 48 != 0 }
++        return when {
++            tx && rx -> "BIDIRECTIONAL_UNVERIFIED"
++            tx -> "WRITE_WITHOUT_NOTIFY"
++            rx -> "NOTIFY_WITHOUT_WRITE"
++            else -> "NO_COMMAND_PAIR"
++        }
++    }
++}
+diff --git a/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt b/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt
+index cd91d1d..5227487 100644
+--- a/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt
++++ b/app/src/main/java/com/example/mxautoswitch/VendorGattProbe.kt
+@@ -102,11 +102,14 @@ internal class VendorGattProbe(
+         else finish(outcome, "시간 초과 phase=$phase; 미지원으로 단정할 수 없음")
+     }
+ 
+-    fun start(target: BluetoothDevice, captureVendorRead: Boolean = false, hidOnly: Boolean = false, returnToLaptop: Boolean = false, vendorOnly: Boolean = false, testCccd: Boolean = false) {
++    private var inventoryOnly = false
++
++    fun start(target: BluetoothDevice, captureVendorRead: Boolean = false, hidOnly: Boolean = false, returnToLaptop: Boolean = false, vendorOnly: Boolean = false, testCccd: Boolean = false, inventory: Boolean = false) {
+         cancel()
+         device = target
+         this.hidOnly = hidOnly
+         this.vendorOnly = vendorOnly
++        inventoryOnly = inventory && vendorOnly && !verifiedShell && !captureVendorRead && !testCccd
+         this.returnToLaptop = returnToLaptop && hidOnly && !this.vendorOnly
+         passiveReads = 0
+         manualRaw = vendorOnly && captureVendorRead
+@@ -140,7 +143,7 @@ internal class VendorGattProbe(
+         log("V11_START", if (this.vendorOnly) "vendorOnly=true rawHex=$manualRaw; 단일 연결·읽기 전용" else "hidOnly=$hidOnly rawHex=$captureVendorRead; 최대 3가지 GATT 연결 모드; 확인된 HID++ 경로에서만 조회")
+         snapshot()
+         if (this.vendorOnly) {
+-            log("V18_VENDOR_START", if (activeCccd) "V19 표준 CCCD만 진단; HID 접근 없음" else "일반 앱 UID · 읽기/로컬 알림 등록 진단 · 원격 쓰기 및 HID 접근 없음")
++            log("V18_VENDOR_START", if (inventoryOnly) "V20 기기 정보 및 서비스 구성만 검사" else if (activeCccd) "V19 표준 CCCD만 진단; HID 접근 없음" else "일반 앱 UID · 읽기/로컬 알림 등록 진단 · 원격 쓰기 및 HID 접근 없음")
+             handler.postDelayed(passiveDeadline, if (activeCccd) 65000L else if (manualRaw) 45000L else 15000L)
+         }
+         connectAttempt(0)
+@@ -273,6 +276,7 @@ internal class VendorGattProbe(
+                 "${it.uuid} properties=0x${it.properties.toString(16)}"
+             })
+         }
++        if (inventoryOnly) { inventory(g); return }
+         if (vendorOnly) { inspectVendorOnly(g); return }
+         if (hidOnly) {
+             log("V11_HID_ONLY", "표준 HID Report Map/Reference만 확인; vendor 특성 읽기 생략")
+@@ -325,6 +329,43 @@ internal class VendorGattProbe(
+     }
+ 
+     // Only UUIDs observed on this model; no vendor payload or report data is written.
++    private fun inventory(g: BluetoothGatt) {
++        var paired = 0
++        var valid = 0
++        for (svc in g.services) {
++            val id = svc.uuid.toString()
++            if (id.endsWith("-0000-1000-8000-00805f9b34fb") && id.startsWith("000018")) continue
++            val type = RouteInventory.classify(svc.characteristics.map { it.properties })
++            if (type == "BIDIRECTIONAL_UNVERIFIED") paired++
++            log("V20_SERVICE", "$id $type")
++            for (c in svc.characteristics) {
++                log("V20_ENDPOINT", "${c.uuid} instance=${c.instanceId} props=${c.properties} descriptors=" +
++                    c.descriptors.joinToString { it.uuid.toString() })
++            }
++        }
++        val info = g.services.singleOrNull { it.uuid.toString() == RouteInventory.info }
++        for (field in RouteInventory.fields) {
++            val c = info?.characteristics?.singleOrNull { it.uuid.toString() == field }
++            if (c == null || c.properties and 2 == 0) {
++                log("V20_INFO_SKIP", "$field missing, duplicate or unreadable")
++                continue
++            }
++            queue.add {
++                operation("read", c, { g.readCharacteristic(c) }) { status, bytes ->
++                    val data = if (status == 0) RouteInventory.decode(field, bytes) else "FAILED"
++                    if (status == 0 && data != "INVALID" && data != "BLOCKED") valid++
++                    log("V20_INFO", "$field status=$status $data")
++                    next()
++                }
++            }
++        }
++        queue.add {
++            log("V20_INVENTORY", "valid=$valid/3 pairedServices=$paired protocol=UNVERIFIED writes=0")
++            finish("VENDOR_UNVERIFIED", "기기 정보 $valid/3 · 쓰기와 알림을 지원하는 전용 서비스 ${paired}개 · HID++ 미확인, 전환 없음")
++        }
++        next()
++    }
++
+     private fun inspectVendorOnly(g: BluetoothGatt) {
+         val fd = g.getService(FD72)
+         val candidates = listOf(1, 2, 4, 5).mapNotNull { n ->
+@@ -806,7 +847,11 @@ internal class VendorGattProbe(
+             is BluetoothGattDescriptor -> target.characteristic
+             else -> null
+         }
+-        if (!(allowCccdTest && activeCccd && vendorOnly && kind == "cccd" &&
++        if (inventoryOnly) {
++            if (kind != "read" || target !is BluetoothGattCharacteristic || !RouteInventory.allowed(target.service?.uuid?.toString(), target.uuid.toString())) {
++                finish("BLOCKED", "기기 정보 외 접근 차단"); return
++            }
++        } else if (!(allowCccdTest && activeCccd && vendorOnly && kind == "cccd" &&
+                 VendorAccessGate.allows(true, "descriptor", characteristic?.service?.uuid?.toString(), characteristic?.uuid?.toString(), (target as? BluetoothGattDescriptor)?.uuid?.toString())) &&
+             !VendorAccessGate.allows(vendorOnly, kind, characteristic?.service?.uuid?.toString(),
+                 characteristic?.uuid?.toString(), (target as? BluetoothGattDescriptor)?.uuid?.toString())) {
+@@ -859,6 +904,7 @@ internal class VendorGattProbe(
+         log("CHANGE_HOST_RESULT", "$result | $detail")
+         log("V11_COMPLETE", "완료 · $result · " + if (switchAttempted) "PC 연결 미확인" else "실제 채널 전환 미실행")
+         cancel()
++        if (inventoryOnly) onUpdate(detail)
+         onFinish?.invoke(result, detail)
+     }
+ 
+diff --git a/app/src/test/java/com/example/mxautoswitch/RouteInventoryTest.kt b/app/src/test/java/com/example/mxautoswitch/RouteInventoryTest.kt
+new file mode 100644
+index 0000000..2cae1e9
+--- /dev/null
++++ b/app/src/test/java/com/example/mxautoswitch/RouteInventoryTest.kt
+@@ -0,0 +1,33 @@
++package com.example.mxautoswitch
++import org.junit.Test
++import org.junit.Assert.*
++
++class RouteInventoryTest {
++    private val r = RouteInventory
++    @Test fun excludesSerialAndHid() {
++        assertFalse(r.allowed(r.info, r.standard("2a25")))
++        assertFalse(r.allowed(r.standard("1812"), r.fields.first()))
++        assertFalse(r.allowed(r.info, null))
++        assertTrue(r.fields.all { r.allowed(r.info,it) })
++    }
++    @Test fun pnpLittleEndian() {
++        assertEquals("source=2 vid=046d pid=b034 rev=0100", r.decode(r.fields.last(),byteArrayOf(2,109,4,52,-80,0,1)))
++    }
++    @Test fun malformedIds() {
++        assertEquals("INVALID",r.decode(r.fields.last(),ByteArray(6)))
++        assertEquals("INVALID",r.decode(r.fields.last(),ByteArray(7)))
++    }
++    @Test fun sanitizesText() {
++        assertEquals("MX Master 3S",r.decode(r.fields.first(),"MX Master 3S".toByteArray()))
++        assertEquals("INVALID",r.decode(r.fields.first(),"bad\nfield".toByteArray()))
++    }
++    @Test fun v19Snapshot() {
++        assertEquals("WRITE_WITHOUT_NOTIFY",r.classify(listOf(2,2,8,2,2,8)))
++        assertEquals("BIDIRECTIONAL_UNVERIFIED",r.classify(listOf(30)))
++    }
++    @Test fun splitAndAbsent() {
++        assertEquals("BIDIRECTIONAL_UNVERIFIED",r.classify(listOf(4,32)))
++        assertEquals("NO_COMMAND_PAIR",r.classify(emptyList()))
++        assertEquals("NOTIFY_WITHOUT_WRITE",r.classify(listOf(18)))
++    }
++}
+diff --git a/scripts/emulator-smoke.sh b/scripts/emulator-smoke.sh
+index 22c1422..2cbc8ad 100755
+--- a/scripts/emulator-smoke.sh
++++ b/scripts/emulator-smoke.sh
+@@ -2,12 +2,12 @@
+ # This test is for an isolated, freshly created CI emulator only.
+ set -euo pipefail
+ PKG=com.example.mxautoswitch
+-V18="$1"
+-V19="$2"
++V19="$1"
++V20="$2"
+ SERIAL="${ANDROID_SERIAL:-emulator-5558}"
+ [[ "$SERIAL" == emulator-* ]] || { echo "Refusing non-emulator device"; exit 1; }
+ ADB=(adb -s "$SERIAL")
+-test -f "$V18" && test -f "$V19"
++test -f "$V19" && test -f "$V20"
+ 
+ timeout 180 "${ADB[@]}" wait-for-device
+ for i in $(seq 1 100); do
+@@ -16,19 +16,19 @@ for i in $(seq 1 100); do
+ done
+ test "$(timeout 8 "${ADB[@]}" shell getprop sys.boot_completed | tr -d '\r')" = 1
+ # Verify the exact named CI AVD before performing any install or data write.
+-timeout 10 "${ADB[@]}" emu avd name | tr -d '\r' | grep -Fx mx-v19
++timeout 10 "${ADB[@]}" emu avd name | tr -d '\r' | grep -Fx mx-v20
+ timeout 10 "${ADB[@]}" shell input keyevent 82
+ timeout 15 "${ADB[@]}" shell wm size 1080x2400
+ timeout 15 "${ADB[@]}" shell wm density 420
+ 
+ tmp=$(mktemp -d)
+ trap 'rm -rf "$tmp"' EXIT
+-timeout 90 "${ADB[@]}" install -g "$V18"
+-timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=18([[:space:]]|$)'
++timeout 90 "${ADB[@]}" install -g "$V19"
++timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=19([[:space:]]|$)'
+ 
+ # Seed a synthetic fixture into the fresh emulator only, then verify exact bytes
+ # before and after updating. Never modify the actual user's files or devices.
+-printf 'timestamp,device,event,address\n"2000-01-01","fixture","V18_UPGRADE_MARKER",""\n' > "$tmp/expected.csv"
++printf 'timestamp,device,event,address\n"2000-01-01","fixture","V19_UPGRADE_MARKER",""\n' > "$tmp/expected.csv"
+ cat "$tmp/expected.csv" | timeout 15 "${ADB[@]}" shell -T "run-as $PKG sh -c 'mkdir -p files && cat > files/bluetooth_events.csv'"
+ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat files/bluetooth_events.csv > "$tmp/before.csv"
+ cmp "$tmp/expected.csv" "$tmp/before.csv"
+@@ -38,8 +38,8 @@ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat shared_prefs/v15_auto_return.x
+ cmp "$tmp/settings.xml" "$tmp/settings-before.xml"
+ 
+ 
+-timeout 90 "${ADB[@]}" install -r -g "$V19"
+-timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=19([[:space:]]|$)'
++timeout 90 "${ADB[@]}" install -r -g "$V20"
++timeout 15 "${ADB[@]}" shell dumpsys package "$PKG" | grep -E 'versionCode=20([[:space:]]|$)'
+ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat files/bluetooth_events.csv > "$tmp/after.csv"
+ cmp "$tmp/expected.csv" "$tmp/after.csv"
+ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat shared_prefs/v15_auto_return.xml > "$tmp/settings-after.xml"
+@@ -50,7 +50,7 @@ sleep 3
+ timeout 15 "${ADB[@]}" shell pidof "$PKG" | grep -E '[0-9]+'
+ timeout 15 "${ADB[@]}" exec-out run-as "$PKG" cat files/bluetooth_events.csv > "$tmp/launched.csv"
+ cmp "$tmp/expected.csv" "$tmp/launched.csv"
+-echo "PASS: exact V18 install, signed V19 upgrade, byte-for-byte CSV retention and launch"
++echo "PASS: exact V19 install, signed V20 upgrade, byte-for-byte CSV retention and launch"
+ 
+ dump_ui() {
+   local out="$1"
+@@ -70,7 +70,7 @@ python3 - "$tmp/main.xml" "$tmp/click.txt" <<'PY'
+ import re, sys, xml.etree.ElementTree as ET
+ nodes = list(ET.parse(sys.argv[1]).getroot().iter('node'))
+ texts = [n.get('text', '') for n in nodes]
+-assert any('MX Auto Switch v19' in t for t in texts), texts
++assert any('MX Auto Switch v20' in t for t in texts), texts
+ assert any('마우스 노트북 복귀 테스트' in t for t in texts), texts
+ assert any('전용 GATT 원시 HEX 진단' in t for t in texts), texts
+ assert any('CCCD 공식 API 구독 검증' in t for t in texts), texts
+@@ -81,7 +81,7 @@ bounds = [int(x) for x in re.findall(r'\d+', button.get('bounds', ''))]
+ assert len(bounds) == 4 and bounds[2] > bounds[0] and bounds[3] > bounds[1], bounds
+ with open(sys.argv[2], 'w') as f:
+     f.write(f'{(bounds[0] + bounds[2])//2} {(bounds[1] + bounds[3])//2}\n')
+-print('PASS: V19 main activity, both return controls visible')
++print('PASS: V20 main activity, both return controls visible')
+ PY
+ read -r x y < "$tmp/click.txt"
+ timeout 10 "${ADB[@]}" shell input tap "$x" "$y"
+@@ -97,4 +97,4 @@ assert any('복귀 준비 확인' in t for t in texts), texts
+ assert any('페어링이 확인되지 않았습니다' in t or '블루투스를 켜 주세요' in t or '블루투스 권한' in t for t in texts), texts
+ print('PASS: ordinary Bluetooth button displays missing device/permission status without Shizuku without a crash or real HID hardware')
+ PY
+-echo 'PASS: exact V18 install, signed V19 upgrade, byte-for-byte CSV retention, version, launch and UI smoke'
++echo 'PASS: exact V19 install, signed V20 upgrade, byte-for-byte CSV retention, version, launch and UI smoke'
