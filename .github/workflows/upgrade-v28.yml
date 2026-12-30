@@ -1,0 +1,120 @@
+name: Verify V27 to V28 upgrade on Android 35
+on:
+  push:
+    branches: [v28-development]
+    paths: ['.github/workflows/upgrade-v28.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  emulator-smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Extract smoke script
+        run: |
+          set -euo pipefail
+          echo 'c2db63b23eeb832820ec142dcba0a8d44acc1ee2ff140758652cc96eae22f6f9  MX-Auto-Switch-Android-Diagnostic-v9.zip' | sha256sum --check
+          unzip -q MX-Auto-Switch-Android-Diagnostic-v9.zip -d source
+          git apply --check --directory=source patches/v10.patch
+          git apply --directory=source patches/v10.patch
+          git apply --check --directory=source patches/v11.patch
+          git apply --directory=source patches/v11.patch
+          git apply --check --directory=source patches/v12.patch
+          git apply --directory=source patches/v12.patch
+          git apply --check --directory=source patches/v13.patch
+          git apply --directory=source patches/v13.patch
+          git apply --check --directory=source patches/v14.patch
+          git apply --directory=source patches/v14.patch
+          git apply --check --directory=source patches/v15.patch
+          git apply --directory=source patches/v15.patch
+          git apply --check --directory=source patches/v16.patch
+          git apply --directory=source patches/v16.patch
+          git apply --check --directory=source patches/v17.patch
+          git apply --directory=source patches/v17.patch
+          git apply --check --directory=source patches/v18.patch
+          git apply --directory=source patches/v18.patch
+          git apply --check --directory=source patches/v19.patch
+          git apply --directory=source patches/v19.patch
+          git apply --check --directory=source patches/v20.patch
+          git apply --directory=source patches/v20.patch
+          git apply --check --directory=source patches/v21.patch
+          git apply --directory=source patches/v21.patch
+          git apply --check --directory=source patches/v22.patch
+          git apply --directory=source patches/v22.patch
+          git apply --check --directory=source patches/v23.patch
+          git apply --directory=source patches/v23.patch
+          git apply --check --directory=source patches/v24.patch
+          git apply --directory=source patches/v24.patch
+          git apply --check --directory=source patches/v28.patch
+          git apply --directory=source patches/v28.patch
+          grep -F 'versionCode 28' source/app/build.gradle
+      - uses: actions/download-artifact@v4
+        with:
+          name: mx-auto-switch-v28-signed-apk
+          run-id: '52661473367'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: v28
+      - name: Verify exact candidate and set baseline to 27
+        run: |
+          echo 'b57db10198ba37cdcc7e540a1cc54e8a97916e780734d6aecacdc268c7653311  v28/MX-Auto-Switch-v28-signed.apk' | sha256sum --check
+          sed -i 's/V26/V27/g;s/versionCode=26/versionCode=27/g' source/scripts/emulator-smoke.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: mx-auto-switch-v27-signed-apk
+          run-id: '52636964239'
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: v27
+      - name: Verify exact delivered V27 APK
+        run: echo '520c455adf4ccfb302e5bd4600638f290cc62587c11a0139ec4e849f6a8bc8b5  v27/MX-Auto-Switch-v27-signed.apk' | sha256sum --check
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Prepare and boot API 35 emulator; verify signed V27 to V28 upgrade
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -e /dev/kvm ]; then
+            echo 'Emulator test NOT EXECUTED: /dev/kvm missing' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          sudo chown "$(id -u):$(id -g)" /dev/kvm
+          test -r /dev/kvm && test -w /dev/kvm
+          sdk="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export PATH="$sdk/cmdline-tools/latest/bin:$sdk/platform-tools:$sdk/emulator:$PATH"
+          export ANDROID_AVD_HOME="$RUNNER_TEMP/mx-v28-avds"
+          export ANDROID_SERIAL=emulator-5558
+          mkdir -p "$ANDROID_AVD_HOME"
+          test -x "$sdk/cmdline-tools/latest/bin/sdkmanager"
+          test -x "$sdk/cmdline-tools/latest/bin/avdmanager"
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" --install --sdk_root="$sdk" "platform-tools" "emulator" "system-images;android-35;google_apis;x86_64"
+          # AVD creation, verification and boot share the same environment; do not
+          # rely on HOME or a separate step's inferred Android SDK installation.
+          printf 'no\n' | "$sdk/cmdline-tools/latest/bin/avdmanager" create avd --force -n mx-v28 -k "system-images;android-35;google_apis;x86_64" -p "$ANDROID_AVD_HOME/mx-v28.avd"
+          test -s "$ANDROID_AVD_HOME/mx-v28.ini"
+          test -s "$ANDROID_AVD_HOME/mx-v28.avd/config.ini"
+          "$sdk/emulator/emulator" -list-avds | grep -Fx mx-v28
+          "$sdk/platform-tools/adb" start-server
+          "$sdk/emulator/emulator" -avd mx-v28 -port 5558 -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect -no-snapshot -wipe-data > "$RUNNER_TEMP/mx-v28-emulator.log" 2>&1 &
+          emulator_pid=$!
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if [ "$rc" -ne 0 ]; then
+              echo 'Emulator smoke test NOT PASSED; see logs.' >> "$GITHUB_STEP_SUMMARY"
+              if [ -f "$RUNNER_TEMP/mx-v28-emulator.log" ]; then tail -80 "$RUNNER_TEMP/mx-v28-emulator.log" || true; fi
+              timeout 10 "$sdk/platform-tools/adb" devices -l || true
+            fi
+            timeout 10 "$sdk/platform-tools/adb" -s "$ANDROID_SERIAL" emu kill >/dev/null 2>&1 || true
+            kill "$emulator_pid" 2>/dev/null || true
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          sleep 3
+          kill -0 "$emulator_pid"
+          timeout 600 bash source/scripts/emulator-smoke.sh v27/MX-Auto-Switch-v27-signed.apk v28/MX-Auto-Switch-v28-signed.apk | tee "$RUNNER_TEMP/mx-v28-smoke.log"
+          cat "$RUNNER_TEMP/mx-v28-smoke.log" >> "$GITHUB_STEP_SUMMARY"
